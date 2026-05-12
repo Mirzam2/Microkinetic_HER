@@ -1,0 +1,158 @@
+# =============================================================================
+#  Phase 1: H-diffusion barriers on Mo-S nanoclusters via NEP + harmonic TST
+#  All paths are relative to project root unless absolute.
+# =============================================================================
+
+nep:
+  # Path to the trained NEP potential file (txt format, NEP v4)
+  potential_file: "data/nep.txt"
+  # 'cpu' is faster than 'gpu' for tiny clusters (<50 atoms) due to launch overhead
+  device: "cpu"
+
+geometry:
+  # Pre-relaxed bare cluster, any ASE-readable format (xyz, vasp, cif, ...)
+  cluster_file: "data/Mo6S8.xyz"
+  # Vacuum padding around cluster (Å). 15 Å is plenty for short-range NEP.
+  vacuum: 15.0
+
+minima_search:
+  # Distance to place trial H above each atom (Å). Per-element dict.
+  h_above_atom: {S: 1.4, Mo: 1.7}
+  h_above_default: 1.5
+  h_above_bridge: 1.0
+  bridge_cutoff: 4.0
+  fmax: 0.01
+  max_steps: 500
+  # Drop relaxed configurations more than this above the global minimum
+  # (filters out non-binding states where H got pushed away from the cluster)
+  binding_filter_eV: 1.5
+  # Dedup tolerances. NEP surfaces are noisier than DFT, so be generous:
+  # ~20 meV captures vibrational lock-in around the same physical site,
+  # 0.4 Å RMSD merges H positions that differ only by Mo6 cage breathing.
+  dedup_E_tol: 0.020
+  dedup_rmsd_tol: 0.40
+  # Dense spherical sampling around each backbone atom.
+  # Generates N points uniformly (Fibonacci) on a sphere at the same radius
+  # as h_above_atom, then keeps only those outside the cluster ConvexHull.
+  # This catches binding modes missed by the single-outward-direction approach
+  # (e.g. tilted S–H sites on concave cluster faces).
+  sphere_n_angles: 12
+
+graph:
+  pair_cutoff: 5.0
+  # Group neighbours of the same type into transition classes if their
+  # H-H distances differ by less than this. e.g. cis (~3 Å) vs trans (~5 Å)
+  # neighbours form distinct geometric classes.
+  distance_bucket_AA: 0.5
+
+orbits:
+  # Two minima are members of the same symmetry orbit if their NEP
+  # energies match within this tolerance. NEP-cluster artefacts of
+  # ~10^-6 eV are well below this threshold while different physical
+  # types differ by >10 meV.
+  energy_tol_eV: 0.005
+  # Filter for endohedral / artefact sites: any minimum with H closer to
+  # cluster centre than this is dropped before classification.
+  min_distance_from_centre: 2.5
+
+decompose:
+  # When checking whether an interior image is a local minimum, require
+  # it to be deeper than its neighbours by at least this much (eV).
+  # Avoids splitting on numerical noise.
+  interior_min_tol_eV: 0.005
+  # When classifying a relaxed segment endpoint against existing types:
+  energy_match_tol_eV: 0.010   # allow ~10 meV slop vs. orbit energies
+  position_match_tol_AA: 0.5   # H position match in cluster frame
+  # Safety filters for degenerate segments:
+  max_h_backbone_dist_AA: 3.5  # H farther than this from any Mo/S → desorbed, skip
+  max_h_h_endpoint_dist_AA: 5.0  # H-H gap between endpoints > this → non-adjacent pair, skip
+  # When a new type is discovered during path decomposition, expand its orbit
+  # using point-group symmetry (requires spglib). Gives correct multiplicity
+  # and auto-generates NEB pairs to all neighbouring known types.
+  expand_discovered_orbits: true
+
+neb:
+  n_images: 10
+  k_spring: 0.1
+  fmax_pre_ci: 0.10
+  fmax_final: 0.03
+  max_steps_pre_ci: 300
+  max_steps_ci: 300
+  interpolation: "idpp"
+  # Number of NEB paths to run in parallel (ProcessPoolExecutor).
+  # 0 = auto-detect (os.cpu_count()). Tip: set OMP_NUM_THREADS so that
+  # n_workers * OMP_NUM_THREADS <= total CPU cores on the node.
+  n_workers: 0
+
+vibrations:
+  delta: 0.001
+  # Number of zero modes for the system:
+  #   6  -- non-linear isolated cluster (3 trans + 3 rot)
+  #   3  -- periodic system (only acoustic at Gamma)
+  #   5  -- linear molecule (3 trans + 2 rot)
+  n_zero_modes: 6
+  # Frequency below which (signed!) we call a mode genuinely imaginary.
+  # Real-imaginary boundary; -30 cm^-1 is conservative.
+  imag_threshold_cm: 60.0
+  # Frequency above which a mode is real. Modes with freq between
+  # -imag_threshold_cm and +zero_threshold_cm count as zero (translation/rotation).
+  zero_threshold_cm: 10.0
+  # Pairs with barriers outside [min, max] are skipped before the Hessian
+  # is even computed -- they are duplicates (Ea ~ 0) or dissociative paths
+  # (Ea > few eV is non-physical for H surface diffusion).
+  min_accepted_barrier_eV: 0.005
+  max_accepted_barrier_eV: 4.0
+
+analysis:
+  temperatures: [298.15, 300, 350, 400, 500, 700]
+  # For comparison with HER turnover (from your microkinetic model).
+  # For Mo6S8: j0 = 1.3e-1 mA/cm^2, rho_sites = 1e14 cm^-2:
+  #   k_HER = j0 / (2e * rho_sites) ~ 4e3 s^-1 at η = η10
+  k_HER_reference_invs: 4.0e3
+  k_HER_eta_label: "η = η10 (Mo6S8 reference)"
+
+h2_minima:
+  h2_above_atom: {S: 1.7, Mo: 2.0}
+  h2_above_default: 1.8
+  h2_bond_AA: 0.74
+  h2_tilt_deg: 30.0
+  fmax: 0.01
+  max_steps: 500
+  anchor_max_dist_AA: 2.0
+  max_hh_dist_AA: 1.5
+  max_h_backbone_dist_AA: 3.5
+
+microkinetics:
+  enabled: true
+  mechanism: "VHT"            # V | VH | VHT
+  T_K: 298.15
+  U_min: -0.5
+  U_max:  0.1
+  U_step: 0.01
+  bep:
+    G0_V_eV:   0.7
+    G0_H_eV:   0.7
+    G0_T_eV:   0.7
+    G0_des_eV: 0.0   # H2* desorption has no intrinsic barrier (physisorption -> gas)
+    alpha: 0.5
+    nu_invs: 1.0e13
+  corrections:
+    corr_H_eV:  0.24
+    corr_H2_eV: 0.10
+  density:
+    sites_per_cm2: 1.0e14
+  weighting: "multiplicity"   # multiplicity | uniform
+  p_H2_ref: 0.0
+  solver:
+    method: "least_squares"
+    tol:    1.0e-10
+    maxiter: 200
+  k_hop_scaling: 1.0          # debug knob, set to 0 to decouple diffusion
+  zpe_corrections:
+    enabled: true             # per-type ZPE from type_XX.npz (uses existing Hessians)
+  wigner:
+    enabled: false            # Wigner tunneling correction for hop rates; uses saddle imag freq
+
+io:
+  results_dir: "results_new_potential/results_Mo6S8"
+  log_level: "INFO"

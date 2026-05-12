@@ -1,0 +1,687 @@
+"""
+Coupled diffusion + HER microkinetics on type-graph.
+
+Reaction set (mechanism switch: V | VH | VHT):
+  Volmer    : * + H+ + e-  -> H*_a           (always on)
+  Heyrovsky : H*_a + H+ + e- -> H2*_a        (VH, VHT)
+  Tafel     : H*_a + H*_b -> H2*_g + *_other (VHT only)
+  Desorption: H2*_a -> H2(g) + *_a           (on if H2* channel active)
+  Hop       : H*_a + *_b <-> *_a + H*_b      (always, from vibs/summary.json)
+
+Unknowns: theta_H[a] per type  (N equations).
+QSSA for theta_H2: kDf >> all other rates, so theta_H2 is eliminated analytically.
+  theta_H2[a] = (kHf[a]*theta_H[a] + r_T_owned[a]) / kDf[a]
+This avoids the 10^12 condition number that kills TRF when solving the 2N system.
+
+BEP barriers:
+  G_act_fwd = max(0, G0 + alpha * dG)
+  G_act_bwd = max(0, G0 - (1-alpha) * dG)
+  k = nu * exp(-G_act / kT)
+
+Master equation (H balance, steady state):
+  r_V[a] - r_H_consume[a] - r_T_fwd_consume[a] - r_diff[a] = 0
+where r_H_consume[a] = kHf[a]*theta_H[a]  (Heyrovsky net, simplified by QSSA)
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.optimize import least_squares
+
+log = logging.getLogger("microkinetics")
+
+kB = 8.617333e-5  # eV/K
+_e = 1.60218e-19  # C
+
+
+# ── config dataclass ──────────────────────────────────────────────────────────
+
+@dataclass
+class MicrokineticsConfig:
+    mechanism: str        # "V" | "VH" | "VHT"
+    T_K: float
+    G0_V_eV: float
+    G0_H_eV: float
+    G0_T_eV: float
+    G0_des_eV: float
+    alpha: float
+    nu_invs: float
+    corr_H_eV: float
+    corr_H2_eV: float
+    sites_per_cm2: float
+    weighting: str        # "multiplicity" | "uniform"
+    p_H2_ref: float
+    solver_tol: float
+    solver_maxiter: int
+    k_hop_scaling: float
+
+    @classmethod
+    def from_cfg(cls, cfg: dict) -> "MicrokineticsConfig":
+        mk  = cfg["microkinetics"]
+        bep = mk["bep"]
+        cor = mk["corrections"]
+        sol = mk["solver"]
+        return cls(
+            mechanism      = mk["mechanism"],
+            T_K            = float(mk["T_K"]),
+            G0_V_eV        = float(bep["G0_V_eV"]),
+            G0_H_eV        = float(bep["G0_H_eV"]),
+            G0_T_eV        = float(bep["G0_T_eV"]),
+            G0_des_eV      = float(bep["G0_des_eV"]),
+            alpha          = float(bep["alpha"]),
+            nu_invs        = float(bep["nu_invs"]),
+            corr_H_eV      = float(cor["corr_H_eV"]),
+            corr_H2_eV     = float(cor["corr_H2_eV"]),
+            sites_per_cm2  = float(mk["density"]["sites_per_cm2"]),
+            weighting      = mk.get("weighting", "multiplicity"),
+            p_H2_ref       = float(mk.get("p_H2_ref", 0.0)),
+            solver_tol     = float(sol["tol"]),
+            solver_maxiter = int(sol["maxiter"]),
+            k_hop_scaling  = float(mk.get("k_hop_scaling", 1.0)),
+        )
+
+
+# ── H2 gas reference ──────────────────────────────────────────────────────────
+
+def compute_h2_gas_reference(potential_file: str, device: str,
+                              cache_path: Path) -> float:
+    """Relax isolated H2 in a vacuum box, cache result, return E in eV."""
+    cache_path = Path(cache_path)
+    if cache_path.is_file():
+        with open(cache_path) as f:
+            data = json.load(f)
+        log.info("H2 gas reference from cache: %.6f eV", data["E_h2_gas_eV"])
+        return float(data["E_h2_gas_eV"])
+
+    from ase import Atoms
+    from ase.optimize import BFGS
+    from ase.constraints import FixCom
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from nep_calculator import make_calculator
+
+    h2 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+    h2.center(vacuum=12.0)
+    h2.calc = make_calculator(potential_file, device)
+    h2.set_constraint(FixCom())
+    opt = BFGS(h2, logfile=None)
+    opt.run(fmax=0.01, steps=300)
+    E = float(h2.get_potential_energy())
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(cache_path, "w") as f:
+        json.dump({"E_h2_gas_eV": E}, f, indent=2)
+    log.info("H2 gas reference computed: %.6f eV  → %s", E, cache_path)
+    return E
+
+
+# ── adsorption free energies ──────────────────────────────────────────────────
+
+def compute_dG_ads_H(types: list[dict], E_bare: float,
+                     E_H2_gas: float, corr_H: float) -> dict[int, float]:
+    """dG_ads_H[type_id] = E[cluster+H] - E_bare - 0.5*E[H2(g)] + corr_H."""
+    out = {}
+    for t in types:
+        tid = int(t["type_id"])
+        E_ch = t.get("energy_eV")
+        if E_ch is None:
+            log.warning("type %s has no energy_eV, skipping", t.get("type_label"))
+            continue
+        out[tid] = float(E_ch) - E_bare - 0.5 * E_H2_gas + corr_H
+    return out
+
+
+def compute_dG_ads_H2(h2_minima: list[dict], E_bare: float,
+                      E_H2_gas: float, corr_H2: float) -> dict[int, float]:
+    """dG_ads_H2[type_id] = E[cluster+H2] - E_bare - E[H2(g)] + corr_H2."""
+    out = {}
+    for entry in h2_minima:
+        tid = int(entry["type_id"])
+        if entry.get("flags") and any(
+            f in ("H2_DISSOCIATED", "H2_DESORBED_DURING_RELAX")
+            for f in entry["flags"]
+        ):
+            continue
+        E_ch2 = entry.get("E_cluster_H2_eV")
+        if E_ch2 is None:
+            continue
+        out[tid] = float(E_ch2) - E_bare - E_H2_gas + corr_H2
+    return out
+
+
+# ── hop table ────────────────────────────────────────────────────────────────
+
+def _parse_class_from_segment_id(segment_id: str) -> int:
+    """Extract transition_class integer from segment_id like 'path_A_B_c2_seg0'."""
+    import re
+    m = re.search(r"_c(\d+)_", segment_id)
+    return int(m.group(1)) if m else 0
+
+
+_HC_EV_CM = 1.2399e-4  # h*c in eV·cm (for Wigner and ZPE)
+
+
+def build_hop_table(vibs_summary: dict, _transitions_graph: list[dict],
+                    T_K: float,
+                    wigner: bool = False,
+                    ) -> dict[tuple[int, int, int], tuple[float, float]]:
+    """
+    Returns {(alpha, beta, transition_class): (k_fwd, k_bwd)} for T_K.
+
+    transition_class is parsed from segment_id (pattern: path_A_B_cX_segY).
+    Drops edges where nu0 is null.
+    When multiple segments map to the same (alpha, beta, class), the one with
+    the highest forward rate is kept.
+
+    wigner=True multiplies each rate by the Wigner tunneling correction
+      kappa = 1 + (h*c*|nu*| / k_B*T)^2 / 24
+    using the imaginary saddle frequency already stored in vibs/summary.json.
+    """
+    kT = kB * T_K
+    table: dict[tuple[int, int, int], tuple[float, float]] = {}
+
+    for tr in vibs_summary.get("transitions", []):
+        if tr.get("nu0_fwd_invs") is None:
+            log.debug("skipping null-nu0 segment %s", tr.get("segment_id"))
+            continue
+
+        a   = int(tr["type_alpha"])
+        b   = int(tr["type_beta"])
+        cid = _parse_class_from_segment_id(tr.get("segment_id", ""))
+
+        kf_dict = tr.get("k_fwd_per_T", {})
+        kb_dict = tr.get("k_bwd_per_T", {})
+
+        T_str = str(T_K)
+        if T_str not in kf_dict:
+            T_str_int = str(int(T_K)) if T_K == int(T_K) else None
+            if T_str_int and T_str_int in kf_dict:
+                T_str = T_str_int
+            else:
+                available = list(kf_dict.keys())
+                raise ValueError(
+                    f"T_K={T_K} not found in k_fwd_per_T for segment "
+                    f"{tr.get('segment_id')}. Available: {available}. "
+                    "Add 298.15 to analysis.temperatures and rerun steps 04–05."
+                )
+
+        kf = float(kf_dict[T_str])
+        kb = float(kb_dict[T_str])
+
+        if wigner:
+            nu_imag = abs(tr.get("imag_freq_at_saddle_cm") or 0.0)
+            if nu_imag > 0:
+                u_star = _HC_EV_CM * nu_imag / kT
+                kappa = 1.0 + u_star ** 2 / 24.0
+                kf *= kappa
+                kb *= kappa
+
+        # keep the entry with the highest forward rate for this (a, b, class)
+        key = (a, b, cid)
+        if key not in table or kf > table[key][0]:
+            table[key] = (kf, kb)
+
+    return table
+
+
+def tafel_owner(dG_H2: dict[int, float], alpha_id: int, beta_id: int) -> int:
+    """Return type_id that owns the H2* product (argmin dG_ads_H2 over {alpha, beta})."""
+    ga = dG_H2.get(alpha_id, math.inf)
+    gb = dG_H2.get(beta_id, math.inf)
+    return alpha_id if ga <= gb else beta_id
+
+
+def tafel_metrics(U_grid: np.ndarray, J_arr: np.ndarray) -> dict:
+    """
+    Fit Tafel slope and extract j0, eta10 from log|J| vs eta = -U.
+
+    Sorting by eta and fitting the low-current (Tafel-linear) region only,
+    avoiding saturation and solver-artefact tails.
+    """
+    pos = (J_arr > 0) & np.isfinite(J_arr)
+    if pos.sum() < 4:
+        return {"j0_mA_cm2": None, "eta10_V": None, "tafel_slope_mVdec": None}
+
+    U_p   = U_grid[pos]
+    J_p   = J_arr[pos]
+    eta_p = -U_p  # overpotential, positive for cathodic
+
+    # sort by eta ascending
+    order  = np.argsort(eta_p)
+    eta_s  = eta_p[order]
+    J_s    = J_p[order]
+    logJ_s = np.log10(J_s)
+
+    # eta10: find crossing of J=10 via interpolation on sorted data
+    target = 10.0
+    eta10  = None
+    if J_s.max() >= target and J_s.min() <= target:
+        for k in range(len(J_s) - 1):
+            if J_s[k] <= target <= J_s[k + 1]:
+                frac = (target - J_s[k]) / (J_s[k + 1] - J_s[k] + 1e-300)
+                eta10 = float(eta_s[k] + frac * (eta_s[k + 1] - eta_s[k]))
+                break
+
+    # Tafel fit: use the lower-J half (Tafel-linear region before saturation)
+    j_median = float(np.median(J_s))
+    tafel_mask = J_s <= j_median
+    if tafel_mask.sum() < 3:
+        tafel_mask = np.ones(len(J_s), dtype=bool)
+
+    eta_fit  = eta_s[tafel_mask]
+    logJ_fit = logJ_s[tafel_mask]
+
+    try:
+        coeffs = np.polyfit(eta_fit, logJ_fit, 1)
+    except Exception:
+        return {"j0_mA_cm2": None, "eta10_V": eta10, "tafel_slope_mVdec": None}
+
+    slope_dec_per_V = coeffs[0]           # d(log10 J)/d(eta), units V⁻¹
+    slope_mVdec = abs(1000.0 / slope_dec_per_V) if abs(slope_dec_per_V) > 1e-6 else None
+    j0 = 10.0 ** coeffs[1]               # extrapolate to eta=0
+
+    return {
+        "j0_mA_cm2":         float(j0),
+        "eta10_V":           eta10,
+        "tafel_slope_mVdec": float(slope_mVdec) if slope_mVdec else None,
+    }
+
+
+# ── coupled model ─────────────────────────────────────────────────────────────
+
+class CoupledHERModel:
+    """
+    Steady-state master-equation solver on the type graph.
+
+    QSSA for H2*: kDf >> all other rates at T ~ 300 K with G0_des = 0 eV,
+    so theta_H2[a] = (kHf[a]*theta_H[a] + r_T_owned[a]) / kDf[a].
+    This eliminates the 2N stiff system and gives a well-conditioned N-equation
+    system in theta_H only.
+
+    Parameters
+    ----------
+    types : list of type dicts from all_types.json
+    transitions : list of transition dicts from graph/transitions.json
+    hop_at_T : {(alpha, beta, class): (k_fwd, k_bwd)} from build_hop_table
+    dG_ads_H : {type_id: dG} from compute_dG_ads_H
+    dG_ads_H2 : {type_id: dG} from compute_dG_ads_H2
+    cfg : MicrokineticsConfig
+    """
+
+    def __init__(
+        self,
+        types: list[dict],
+        transitions: list[dict],
+        hop_at_T: dict,
+        dG_ads_H: dict[int, float],
+        dG_ads_H2: dict[int, float],
+        cfg: MicrokineticsConfig,
+    ):
+        self.cfg = cfg
+        self.N = len(types)
+        self.types = types
+        self.dG_H  = dG_ads_H
+        self.dG_H2 = dG_ads_H2
+
+        # type_id -> index in x vector
+        self.ids  = [int(t["type_id"]) for t in types]
+        self.mults = {int(t["type_id"]): int(t["multiplicity"]) for t in types}
+        self.id2i  = {tid: i for i, tid in enumerate(self.ids)}
+
+        # build edge list for diffusion + Tafel
+        self._build_edge_lists(transitions, hop_at_T)
+
+        self._kT = kB * cfg.T_K
+
+    def _bep_fwd(self, G0, dG) -> float:
+        act = max(0.0, G0 + self.cfg.alpha * dG)
+        return self.cfg.nu_invs * math.exp(-act / self._kT)
+
+    def _bep_bwd(self, G0, dG) -> float:
+        act = max(0.0, G0 - (1.0 - self.cfg.alpha) * dG)
+        return self.cfg.nu_invs * math.exp(-act / self._kT)
+
+    def _build_edge_lists(self, transitions: list[dict], hop_at_T: dict):
+        """Pre-build hop edges and Tafel-pair metadata."""
+        # hop edges: list of (ia, ib, m_abc, k_fwd, k_bwd), inter-type only
+        self.hop_edges = []
+        for tr in transitions:
+            a   = int(tr["type_alpha"])
+            b   = int(tr["type_beta"])
+            cid = int(tr.get("transition_class", tr.get("class_id", 0)))
+            if a == b:
+                continue
+            if (a, b, cid) in hop_at_T:
+                kf, kb = hop_at_T[(a, b, cid)]
+            elif (b, a, cid) in hop_at_T:
+                kb, kf = hop_at_T[(b, a, cid)]
+            else:
+                log.debug("hop edge (%d,%d,c%d) not in hop table, skipping", a, b, cid)
+                continue
+            m_abc = int(tr.get("multiplicity", tr.get("m_abc", 1)))
+            kf *= self.cfg.k_hop_scaling
+            kb *= self.cfg.k_hop_scaling
+            ia = self.id2i.get(a)
+            ib = self.id2i.get(b)
+            if ia is None or ib is None:
+                continue
+            self.hop_edges.append((ia, ib, m_abc, kf, kb))
+
+        # Tafel pairs: list of (ia, ib, m_abc, gamma_i)
+        self.tafel_pairs = []
+        if self.cfg.mechanism == "VHT":
+            for tr in transitions:
+                a   = int(tr["type_alpha"])
+                b   = int(tr["type_beta"])
+                m_abc = int(tr.get("multiplicity", tr.get("m_abc", 1)))
+                ia = self.id2i.get(a)
+                ib = self.id2i.get(b)
+                if ia is None or ib is None:
+                    continue
+                if a not in self.dG_H2 or b not in self.dG_H2:
+                    log.debug("Tafel pair (%d,%d) skipped: missing dG_H2", a, b)
+                    continue
+                gamma = tafel_owner(self.dG_H2, a, b)
+                igamma = self.id2i[gamma]
+                self.tafel_pairs.append((ia, ib, m_abc, igamma))
+
+    def _rates_at_U(self, U: float) -> dict:
+        """Return per-type BEP rate constants and Tafel rates at given U."""
+        cfg = self.cfg
+        out: dict[str, Any] = {}
+
+        for tid in self.ids:
+            dGH  = self.dG_H.get(tid, 0.0)
+            dGH2 = self.dG_H2.get(tid)
+            has_h2 = (dGH2 is not None) and (cfg.mechanism in ("VH", "VHT"))
+
+            dGV = dGH + U
+            out[f"kVf_{tid}"] = self._bep_fwd(cfg.G0_V_eV, dGV)
+            out[f"kVb_{tid}"] = self._bep_bwd(cfg.G0_V_eV, dGV)
+
+            if has_h2:
+                dGHey = dGH2 - dGH + U
+                out[f"kHf_{tid}"] = self._bep_fwd(cfg.G0_H_eV, dGHey)
+                out[f"kHb_{tid}"] = self._bep_bwd(cfg.G0_H_eV, dGHey)
+                dGdes = -dGH2
+                out[f"kDf_{tid}"] = self._bep_fwd(cfg.G0_des_eV, dGdes)
+                out[f"kDb_{tid}"] = self._bep_bwd(cfg.G0_des_eV, dGdes)
+            else:
+                out[f"kHf_{tid}"] = 0.0
+                out[f"kHb_{tid}"] = 0.0
+                out[f"kDf_{tid}"] = 0.0
+                out[f"kDb_{tid}"] = 0.0
+
+        out["tafel_rates"] = []
+        for ia, ib, m_abc, igamma in self.tafel_pairs:
+            ta = self.ids[ia]
+            tb = self.ids[ib]
+            tg = self.ids[igamma]
+            dGT = self.dG_H2[tg] - self.dG_H.get(ta, 0.0) - self.dG_H.get(tb, 0.0)
+            kTf = self._bep_fwd(cfg.G0_T_eV, dGT)
+            kTb = self._bep_bwd(cfg.G0_T_eV, dGT)
+            out["tafel_rates"].append((ia, ib, m_abc, igamma, kTf, kTb))
+
+        return out
+
+    def _qssa_theta_H2(self, fH: np.ndarray, rates: dict) -> np.ndarray:
+        """
+        QSSA for theta_H2: valid because kDf >> all other rates.
+          theta_H2[a] = (kHf[a]*theta_H[a] + r_T_owned[a]) / kDf[a]
+
+        r_T_owned[a] = forward Tafel rate from all pairs whose product lands on a.
+        Reverse Tafel contribution to theta_H2 is O(kTb/kDf) << 1, ignored.
+        """
+        N = self.N
+        r_T_owned = np.zeros(N)
+
+        if self.cfg.mechanism == "VHT":
+            for ia, ib, m_abc, igamma, kTf, _kTb in rates["tafel_rates"]:
+                rTf = m_abc * kTf * fH[ia] * fH[ib]
+                r_T_owned[igamma] += rTf
+
+        fH2 = np.zeros(N)
+        for i, tid in enumerate(self.ids):
+            kDf = rates[f"kDf_{tid}"]
+            kHf = rates[f"kHf_{tid}"]
+            if kDf > 0:
+                fH2[i] = (kHf * fH[i] + r_T_owned[i]) / kDf
+        return fH2
+
+    def _residuals(self, x: np.ndarray, U: float) -> np.ndarray:
+        """
+        Residual vector length N (H balance only).
+        x = theta_H[0..N-1].
+        theta_H2 is eliminated via QSSA.
+        """
+        N = self.N
+        fH = x
+
+        rates = self._rates_at_U(U)
+        fH2 = self._qssa_theta_H2(fH, rates)
+        fS = np.maximum(1.0 - fH - fH2, 0.0)
+
+        resH = np.zeros(N)
+
+        for i, tid in enumerate(self.ids):
+            kVf = rates[f"kVf_{tid}"]
+            kVb = rates[f"kVb_{tid}"]
+            kHf = rates[f"kHf_{tid}"]
+            # kHb * fH2 is negligible in QSSA limit (kHb << kDf, fH2 ~ fH*kHf/kDf)
+
+            rV = kVf * fS[i] - kVb * fH[i]
+            rH_consume = kHf * fH[i]  # H* consumed by Heyrovsky -> H2*
+
+            resH[i] += rV - rH_consume
+
+        # Tafel: forward consumes H from both sites; reverse negligible in QSSA
+        if self.cfg.mechanism == "VHT":
+            for ia, ib, m_abc, _igamma, kTf, _kTb in rates["tafel_rates"]:
+                is_intra = (ia == ib)
+                rTf = m_abc * kTf * fH[ia] * fH[ib]
+                if is_intra:
+                    resH[ia] -= 2.0 * rTf
+                else:
+                    resH[ia] -= rTf
+                    resH[ib] -= rTf
+
+        # Diffusion (inter-type only)
+        for ia, ib, m_abc, kf, kb in self.hop_edges:
+            rdiff = m_abc * (kf * fH[ia] * fS[ib] - kb * fH[ib] * fS[ia])
+            resH[ia] -= rdiff
+            resH[ib] += rdiff
+
+        return resH
+
+    def _initial_guess(self, U: float) -> np.ndarray:
+        """
+        Single-site kinetic SS estimate (no diffusion, no Tafel).
+        theta_H = kVf / (kVf + kVb + kHeff)  where kHeff = kHf*kDf/(kHb+kDf) ~ kHf.
+        Returns length-N array (theta_H only).
+        """
+        rates = self._rates_at_U(U)
+        fH = np.zeros(self.N)
+        for i, tid in enumerate(self.ids):
+            kVf = rates[f"kVf_{tid}"]
+            kVb = rates[f"kVb_{tid}"]
+            kHf = rates[f"kHf_{tid}"]
+            kDf = rates[f"kDf_{tid}"]
+            kHb = rates[f"kHb_{tid}"]
+            kHeff = kHf * kDf / (kHb + kDf + 1e-300)
+            fH[i] = kVf / (kVf + kVb + kHeff + 1e-300)
+        return np.clip(fH, 1e-15, 1.0)
+
+    def solve_steady_state(self, U: float,
+                           theta0: np.ndarray | None = None) -> dict:
+        """
+        Solve H-balance master equations at potential U.
+        x = theta_H (length N); theta_H2 computed from QSSA after solving.
+        """
+        N = self.N
+        if theta0 is None:
+            theta0 = self._initial_guess(U)
+        # accept both length-N and legacy length-2N inputs
+        theta0 = np.clip(theta0[:N], 1e-15, 1.0)
+
+        lb = np.zeros(N)
+        ub = np.ones(N)
+
+        result = least_squares(
+            fun=self._residuals,
+            x0=theta0,
+            args=(U,),
+            bounds=(lb, ub),
+            method="trf",
+            ftol=self.cfg.solver_tol,
+            xtol=self.cfg.solver_tol,
+            gtol=self.cfg.solver_tol,
+            max_nfev=self.cfg.solver_maxiter * N * 20,
+        )
+
+        fH = result.x
+        rates = self._rates_at_U(U)
+        fH2 = self._qssa_theta_H2(fH, rates)
+        fS = np.maximum(1.0 - fH - fH2, 0.0)
+
+        inf_norm = float(np.max(np.abs(result.fun)))
+        # residual is in s⁻¹; 1 s⁻¹ is negligible vs typical rates of 1e3+ s⁻¹
+        converged = result.success or inf_norm < 1.0
+
+        if not converged:
+            log.warning("U=%.3f V: H-balance residual = %.2e s⁻¹ (not converged)",
+                        U, inf_norm)
+
+        return {
+            "U": U,
+            "theta_H":  fH.tolist(),
+            "theta_H2": fH2.tolist(),
+            "theta_star": fS.tolist(),
+            "converged": converged,
+            "residual_inf_norm": inf_norm,
+        }
+
+    def j_macroscopic(self, state: dict) -> dict:
+        """
+        Compute per-channel current densities (mA/cm²) from a solved state.
+
+        J_total = J_des = factor * sum_a w_a * (kDf_a * theta_H2_a)
+                        = factor * sum_a w_a * (kHf_a * theta_H_a + r_T_owned_a)
+        This identity holds by QSSA and is mass-balance correct.
+        """
+        cfg = self.cfg
+        N   = self.N
+        U   = state["U"]
+        fH  = np.array(state["theta_H"])
+        fH2 = np.array(state["theta_H2"])
+        fS  = np.maximum(np.array(state["theta_star"]), 0.0)
+
+        rates = self._rates_at_U(U)
+
+        total_m = sum(self.mults[tid] for tid in self.ids)
+        if cfg.weighting == "multiplicity":
+            w = np.array([self.mults[tid] / total_m for tid in self.ids])
+        else:
+            w = np.full(N, 1.0 / N)
+
+        rho = cfg.sites_per_cm2
+        factor = rho * 1e3 * 2.0 * _e  # mA/cm² per (s⁻¹ per site)
+
+        J_V   = 0.0
+        J_H   = 0.0
+        J_des = 0.0
+        J_T   = 0.0
+
+        for i, tid in enumerate(self.ids):
+            kVf = rates[f"kVf_{tid}"]
+            kVb = rates[f"kVb_{tid}"]
+            kHf = rates[f"kHf_{tid}"]
+            kHb = rates[f"kHb_{tid}"]
+            kDf = rates[f"kDf_{tid}"]
+            kDb = rates[f"kDb_{tid}"]
+
+            rV   = kVf * fS[i] - kVb * fH[i]
+            rH   = kHf * fH[i] - kHb * fH2[i]
+            rDes = kDf * fH2[i] - kDb * fS[i] * cfg.p_H2_ref
+
+            J_V   += w[i] * rV
+            J_H   += w[i] * rH
+            J_des += w[i] * rDes
+
+        if cfg.mechanism == "VHT":
+            for ia, ib, m_abc, igamma, kTf, kTb in rates["tafel_rates"]:
+                rTf = m_abc * kTf * fH[ia] * fH[ib]
+                rTb = m_abc * kTb * fH2[igamma] * fS[ia if ia != igamma else ib]
+                J_T += w[igamma] * (rTf - rTb)
+
+        return {
+            "J_total_mA_cm2": factor * J_des,
+            "J_V_mA_cm2":     factor * J_V,
+            "J_H_mA_cm2":     factor * J_H,
+            "J_T_mA_cm2":     factor * J_T,
+            "J_des_mA_cm2":   factor * J_des,
+        }
+
+    def sweep_U(self, U_grid: np.ndarray) -> dict:
+        """
+        Sweep U from least-negative to most-negative (small->large overpotential).
+        Keeps solver on kinetically-correct low-coverage branch.
+        theta_prev is length N (theta_H only, consistent with QSSA reduction).
+        """
+        descending = U_grid[0] < U_grid[-1]
+        sweep_order = U_grid[::-1] if descending else U_grid
+
+        results_ordered = []
+        theta_prev = None  # length N: theta_H
+        for U in sweep_order:
+            guess_kinetic = self._initial_guess(U)
+            if theta_prev is not None:
+                state_warm = self.solve_steady_state(U, theta_prev)
+                state_cold = self.solve_steady_state(U, guess_kinetic)
+                if state_cold["residual_inf_norm"] < state_warm["residual_inf_norm"]:
+                    state = state_cold
+                else:
+                    state = state_warm
+            else:
+                state = self.solve_steady_state(U, guess_kinetic)
+            j = self.j_macroscopic(state)
+            state.update(j)
+            results_ordered.append(state)
+            theta_prev = np.array(state["theta_H"])  # length N
+
+        if descending:
+            results_ordered = results_ordered[::-1]
+        results = results_ordered
+
+        J_tot = np.array([r["J_total_mA_cm2"] for r in results])
+        J_V   = np.array([r["J_V_mA_cm2"]     for r in results])
+        J_H   = np.array([r["J_H_mA_cm2"]     for r in results])
+        J_T   = np.array([r["J_T_mA_cm2"]     for r in results])
+        J_des = np.array([r["J_des_mA_cm2"]   for r in results])
+
+        coverages = {
+            f"theta_H_{self.types[i].get('type_label', str(self.ids[i]))}":
+                np.array([r["theta_H"][i] for r in results])
+            for i in range(self.N)
+        }
+        coverages.update({
+            f"theta_H2_{self.types[i].get('type_label', str(self.ids[i]))}":
+                np.array([r["theta_H2"][i] for r in results])
+            for i in range(self.N)
+        })
+
+        return {
+            "U_grid":  U_grid,
+            "J_total": J_tot,
+            "J_V":     J_V,
+            "J_H":     J_H,
+            "J_T":     J_T,
+            "J_des":   J_des,
+            "coverages": coverages,
+            "states":  results,
+        }

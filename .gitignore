@@ -1,0 +1,44 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Results directories (large data, recomputable)
+results/
+results_*/
+
+# Data files (large binary/text)
+data/*.txt
+data/*.xyz
+*.npz
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+*.ipynb
+
+# Logs
+nohup.out
+*.log
+
+# Archives
+*.zip
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude Code settings
+.claude/
+
+# Generated dashboard (recomputable via 06_visualize.py)
+dashboard.html
+
+# Prepared paths (intermediate data)
+prepared_paths/
