@@ -570,9 +570,14 @@ class CoupledHERModel:
         """
         Compute per-channel current densities (mA/cm²) from a solved state.
 
-        J_total = J_des = factor * sum_a w_a * (kDf_a * theta_H2_a)
-                        = factor * sum_a w_a * (kHf_a * theta_H_a + r_T_owned_a)
-        This identity holds by QSSA and is mass-balance correct.
+        Convention:
+          J_total = J_des = 2e × ρ × r_H₂  (two electrons per H₂ molecule)
+          J_V             = e  × ρ × r_V    (one electron per Volmer event)
+          J_H             = e  × ρ × r_H    (one electron per Heyrovsky event)
+          J_T             = 2e × ρ × r_T    (Tafel H₂ fed by two Volmer precursors)
+
+        Mass balance (QSSA on θ_H): J_V + J_H + J_T = J_total.
+        In the Heyrovsky-dominated regime: J_V ≈ J_H ≈ J_total/2, J_T ≈ 0.
         """
         cfg = self.cfg
         N   = self.N
@@ -590,7 +595,13 @@ class CoupledHERModel:
             w = np.full(N, 1.0 / N)
 
         rho = cfg.sites_per_cm2
-        factor = rho * 1e3 * 2.0 * _e  # mA/cm² per (s⁻¹ per site)
+        # J_total = 2e × r_H₂: two electrons per H₂ molecule produced.
+        # J_V, J_H = e × r_step: one electron transferred per Volmer/Heyrovsky event.
+        # Tafel transfers 0 electrons; J_T = 2e × r_T accounts for the two Volmer
+        # electrons that fed the 2H* consumed by Tafel.
+        # Identity: J_V + J_H + J_T = J_total  (holds by QSSA on theta_H).
+        f2e = rho * 1e3 * 2.0 * _e   # 2e factor — for J_total, J_des, J_T
+        f1e = rho * 1e3 * _e          # 1e factor — for J_V, J_H
 
         J_V   = 0.0
         J_H   = 0.0
@@ -620,11 +631,11 @@ class CoupledHERModel:
                 J_T += w[igamma] * (rTf - rTb)
 
         return {
-            "J_total_mA_cm2": factor * J_des,
-            "J_V_mA_cm2":     factor * J_V,
-            "J_H_mA_cm2":     factor * J_H,
-            "J_T_mA_cm2":     factor * J_T,
-            "J_des_mA_cm2":   factor * J_des,
+            "J_total_mA_cm2": f2e * J_des,   # = J_V + J_H + J_T by QSSA
+            "J_V_mA_cm2":     f1e * J_V,      # 1e per Volmer event
+            "J_H_mA_cm2":     f1e * J_H,      # 1e per Heyrovsky event
+            "J_T_mA_cm2":     f2e * J_T,      # 2e per Tafel H₂ (via 2 Volmer precursors)
+            "J_des_mA_cm2":   f2e * J_des,    # = J_total; H₂ flux × 2e
         }
 
     def sweep_U(self, U_grid: np.ndarray) -> dict:
