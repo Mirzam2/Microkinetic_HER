@@ -154,5 +154,5 @@ microkinetics:
     enabled: false            # Wigner tunneling correction for hop rates; uses saddle imag freq
 
 io:
-  results_dir: "results_new_potential/results_Mo6S8"
+  results_dir: "results_new_potential/results_Mo6S8_fix"
   log_level: "INFO"

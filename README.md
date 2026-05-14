@@ -1,97 +1,176 @@
-# Phase 1: H-diffusion barriers on Mo–S nanoclusters
+# H-Diffusion Microkinetics Pipeline for Mo–S Nanoclusters
 
-Harmonic-TST pipeline for computing H surface-diffusion rates with a NEP
-potential, designed to compare against HER turnover from your microkinetic
-model (`k_HER` from the ACS Energy Materials benchmark, ~10³–10⁴ s⁻¹ at
-operating overpotential for Mo₆S₈).
+A Python pipeline for computing hydrogen surface-diffusion rates on Mo–S nanoclusters
+using a NEP machine-learning interatomic potential, and comparing them to HER
+turnover rates from a coupled microkinetic model.
 
-## What it does
+**Scientific question:** Does H diffuse on the cluster surface faster or slower
+than the HER reaction proceeds at one site? If ⟨k_hop⟩ ≫ k_HER, the localized-
+intermediates assumption in single-site Volmer–Heyrovsky models is valid.
+If not, multi-site Tafel recombination on adjacent sulfide pairs becomes viable.
 
-1. **`01_find_minima.py`** — relaxes the bare cluster, then a grid of H-on-cluster
-   start positions, deduplicates by energy + Kabsch-aligned H position →
-   inequivalent minima.
-2. **`02_build_graph.py`** — collects pairs of minima within a distance cutoff.
-3. **`03_run_neb.py`** — IDPP-initialised NEB → climbing image NEB for every
-   pair, with `remove_rotation_and_translation=True` (essential for floating
-   clusters).
-4. **`04_vibrations.py`** — finite-difference Hessian at each minimum and saddle,
-   classifies modes (imag/zero/real), Vineyard prefactor `ν₀`, classical TST
-   rate `k = ν₀ exp(-Eₐ/kT)`.
-5. **`05_summarize.py`** — Boltzmann-averaged hop rate ⟨k⟩(T), Arrhenius plot,
-   site graph, comparison with `k_HER`.
+**Result for Mo₆S₈ (Phase 1):** ⟨k_hop⟩/k_HER ≈ 10⁶ at 300 K → H diffuses
+one million times faster than HER proceeds → localized-intermediates assumption
+is validated.
 
-## Caching
+---
 
-Each stage writes to `results/<stage>/` and skips work that's already
-done. Delete the relevant subdirectory to force a redo. Hessians are
-particularly expensive — they're cached as `.npz`.
-
-## Setup
+## Installation
 
 ```bash
-pip install ase numpy pyyaml matplotlib calorine
+pip install ase numpy scipy pyyaml matplotlib plotly calorine
 ```
 
-`calorine` provides `CPUNEP` — the ASE-compatible Python wrapper for NEP
-v4 potentials (https://gitlab.com/materials-modeling/calorine).
-For tiny systems (< 50 atoms) CPU mode beats GPU due to launch overhead.
+| Package | Role |
+|---------|------|
+| `ase` | Atoms, NEB, BFGS relaxation |
+| `scipy` | Hessian + least-squares steady-state solver |
+| `calorine` | CPUNEP — ASE-compatible NEP calculator |
+| `plotly` | Self-contained interactive HTML dashboard |
+| `matplotlib` | Per-site kinetics PNG output |
 
-## Configure
+> **HPC note:** `plotly` embeds JS inline — dashboard works without internet.
+> For GPU NEP evaluation set `nep.device: cuda` in `config.yaml` (Tesla V100 only worthwhile for >50 atoms).
 
-Edit `config.yaml`:
-- `nep.potential_file`: path to your trained `nep.txt`
-- `geometry.cluster_file`: pre-relaxed bare cluster (xyz/vasp/cif)
-- `analysis.k_HER_reference_invs`: HER turnover rate from your microkinetic
-  model — for Mo₆S₈ at η=η₁₀, derived from `j₀ = 1.3·10⁻¹ mA/cm²` and
-  `ρ_sites = 10¹⁴ cm⁻²` gives ~4·10³ s⁻¹.
+---
 
-## Run
+## Quick Start — Mo₆S₈ Template
 
+A pre-relaxed Mo₆S₈ cluster geometry is included in `data/Mo6S8.xyz`.
+
+**1. Set your NEP potential path** in `config.yaml`:
+```yaml
+nep:
+  potential_file: /path/to/nep.txt   # your trained NEP v4 model
+  device: cpu                         # or "cuda"
+
+geometry:
+  cluster_file: data/Mo6S8.xyz
+```
+
+**2. Run the full pipeline:**
 ```bash
 bash run_all.sh
 ```
 
-…or run any stage individually for debugging.
+This runs all 10 steps and writes `results/report/dashboard.html`.
 
-## Output (the part that goes in your paper)
+**3. Open the dashboard:**
+```bash
+# locally
+open results/report/dashboard.html
 
-`results/report/final_summary.json` — for each temperature, the
-Boltzmann-averaged ⟨k_hop⟩, the ratio to `k_HER`, and per-site populations.
+# on HPC — copy to laptop first
+scp user@hpc:results/report/dashboard.html .
+```
 
-The verdict you're looking for:
+**4. Per-site kinetics PNGs** (optional, separate script):
+```bash
+python 09_plot_site_kinetics.py
+# → results/microkinetics/site_kinetics_{A,B,C,...}.png
+```
 
-* `⟨k_hop⟩ ≪ k_HER` at operating T → "Localized intermediates"
-  assumption (your section 2.2.6) is **validated**, single-site model OK.
-* `⟨k_hop⟩ ≳ k_HER` → diffusion is fast enough to mediate Tafel
-  recombination on paired sulfide motifs (relevant for Mo₃S₁₃).
+---
 
-## Sanity checks built in
+## Pipeline Steps
 
-- Bare cluster relaxation must converge.
-- Minima dedup logs multiplicities (high multiplicity → many starts collapsed
-  into one symmetric site, expected).
-- NEB flags: NOT_CONVERGED_CI, SADDLE_AT_ENDPOINT, INTERIOR_MIN_AT_*,
-  NEGATIVE_BARRIER.
-- Vibrations flag minima with imag modes (not a true minimum) and saddles
-  with ≠1 imag mode (not first-order saddle).
+| Step | Script | Output |
+|------|--------|--------|
+| 01 | `01_find_minima.py` | H adsorption minima, deduplicated |
+| 1.5 | `015_classify_sites.py` | Symmetry orbit types (A, B, C, …) |
+| 02 | `02_build_graph.py` | Type-resolved transition graph |
+| 03 | `03_run_neb.py` | NEB paths (IDPP → CI-NEB) |
+| 3.5 | `035_decompose_paths.py` | Decompose composite paths into elementary hops |
+| 3.7 | `037_neb_elementary.py` | Re-run NEB on each elementary segment |
+| 04 | `04_vibrations.py` | Hessians + Vineyard prefactors + TST rates |
+| 05 | `05_summarize.py` | Boltzmann-averaged ⟨k_hop⟩, k_hop/k_HER table |
+| 06 | `06_visualize.py` | Interactive Plotly dashboard |
+| 07 | `07_validate_paths.py` | *(optional)* Structural path validation |
+| 08 | `08_microkinetics.py` | Coupled diffusion + HER microkinetics (J–U sweep) |
+| 09 | `09_plot_site_kinetics.py` | Per-site coverage + rate PNGs |
 
-## Recommended pre-flight check (before trusting numbers)
+Each step caches its output to `results/<step>/`. Delete a subdirectory to force a redo.
 
-Pick one converged NEB path, take its 7 images, recompute single-point DFT
-(your usual functional) on each, and compare profile vs NEP.
-- Δ(barrier height) < 0.05 eV → fine
-- 0.05–0.10 eV → borderline, decide based on your tolerance
-- > 0.10 eV → active-learning round needed: add saddle-region configs to
-  training set, refit NEP, rerun.
+---
 
-## Re-using for other clusters
+## Key Output Files
 
-The whole pipeline is cluster-agnostic. To run on Mo₃S₁₃ or anything else,
-just point `geometry.cluster_file` at a different XYZ. The grid generation
-in `01_find_minima.py` uses heuristics based on chemical symbols (S vs Mo)
-and adapts automatically.
+```
+results/report/
+  dashboard.html          # self-contained interactive dashboard (~5 MB)
+  final_summary.json      # ⟨k_hop⟩ per T, k_hop/k_HER ratio, type breakdown
+  final_table.csv         # machine-readable Arrhenius table
 
-For Mo₃S₁₃ specifically, you'll likely want to **decrease `dedup_rmsd_tol`
-to ~0.05 Å** and **increase `bridge_cutoff` to 4.5 Å** — that cluster has
-many close S-S pairs in disulfide motifs that would otherwise be falsely
-merged.
+results/microkinetics/
+  j_vs_U.csv              # J_total, J_V, J_H, J_T, J_des vs potential
+  coverages.csv           # θ_H, θ_H2 per type vs potential
+  summary.json            # Tafel metrics: j₀, η₁₀, Tafel slope
+  site_kinetics_A.png     # per-site kinetics (run step 09)
+  site_kinetics_B.png
+  ...
+```
+
+---
+
+## Dashboard Contents (06_visualize.py)
+
+The HTML dashboard contains 8 interactive figures:
+
+| # | Figure | What it shows |
+|---|--------|---------------|
+| 1 | Arrhenius | log k_fwd vs 1000/T per transition + ⟨k_hop⟩ |
+| 2 | Energy landscape | ΔE bands + Boltzmann populations (T slider) |
+| 3 | Transition graph | Circular graph, edge width ∝ log(k), color = Eₐ (T slider) |
+| 4 | 3D site map | H adsorption sites colored by type on Mo+S backbone |
+| 5 | 3D site map (alternative view) | — |
+| 6 | Polarization curve | J vs U, component breakdown (J_V, J_H, J_T) |
+| 7 | Volcano plot | η₁₀ vs ΔG_H, ΔG_H₂, 2D heatmap, ΔG_H−ΔG_H₂ |
+| 8 | Free energy diagram | HER reaction coordinate for all types at U = −η₁₀ |
+
+Toggle ☀/☾ in the top-right corner to switch between dark and light themes.
+
+---
+
+## Adapting to Other Clusters
+
+The pipeline is cluster-agnostic. To run on Mo₃S₁₃ or any other system:
+
+1. Point `geometry.cluster_file` at your pre-relaxed bare cluster XYZ.
+2. Adjust `config.yaml` tolerances if needed:
+   - Mo₃S₁₃ has many close S–S pairs → decrease `dedup_rmsd_tol` to ~0.05 Å
+   - Larger clusters → increase `graph.pair_cutoff` if needed
+3. Provide a new `nep.potential_file`.
+4. Set `analysis.k_HER_reference_invs` from your microkinetic model.
+
+---
+
+## Mo₆S₈ Reference Results (Phase 1)
+
+| T (K) | ⟨k_hop⟩ (s⁻¹) | k_hop / k_HER |
+|--------|---------------|---------------|
+| 300 | 6.75 × 10⁹ | 1.69 × 10⁶ |
+| 350 | 3.56 × 10¹⁰ | 8.91 × 10⁶ |
+| 400 | 1.24 × 10¹¹ | 3.10 × 10⁷ |
+| 500 | 7.10 × 10¹¹ | 1.78 × 10⁸ |
+| 700 | 5.12 × 10¹² | 1.28 × 10⁹ |
+
+k_HER reference: j₀ ≈ 1.3·10⁻¹ mA/cm², ρ_sites = 10¹⁴ cm⁻² → k_HER ≈ 4·10³ s⁻¹.
+
+---
+
+## Citation
+
+If you use this pipeline, please cite:
+
+> Bychkov, Kravtsov, Kruglov, *Nanoscale* **17**, 27233 (2025).
+
+---
+
+## Smoke Test (no NEP required)
+
+```bash
+python smoke_test.py
+```
+
+Uses ASE EMT on a small Cu+H cluster. Exercises every code path in < 1 minute.
+Numbers are nonsense — only use to verify the pipeline runs after code changes.

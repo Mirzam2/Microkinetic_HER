@@ -98,6 +98,44 @@ def _edge_w(kf, lo, hi):
     f = (math.log10(kf) - math.log10(lo)) / max(math.log10(hi) - math.log10(lo), 1e-10)
     return max(0.5, f * 7 + 0.5)
 
+
+def _mk_eta10(dG_H: float, dG_H2: float | None, bep: dict,
+              T_K: float, rho: float) -> float | None:
+    """Single-site VH model → η₁₀ via BEP.  Returns None on failure."""
+    if dG_H2 is None:
+        return None
+    try:
+        from utils.microkinetics import CoupledHERModel, MicrokineticsConfig
+        from utils.microkinetics import tafel_metrics as _tf
+        kB_ev = 8.617333e-5
+        mkcfg = MicrokineticsConfig(
+            mechanism="VH",
+            T_K=float(T_K),
+            G0_V_eV=float(bep.get("G0_V_eV", 0.7)),
+            G0_H_eV=float(bep.get("G0_H_eV", 0.7)),
+            G0_T_eV=float(bep.get("G0_T_eV", 0.7)),
+            G0_des_eV=float(bep.get("G0_des_eV", 0.0)),
+            alpha=float(bep.get("alpha", 0.5)),
+            nu_invs=float(bep.get("nu_invs", 1e13)),
+            corr_H_eV=0.0, corr_H2_eV=0.0,
+            sites_per_cm2=float(rho),
+            weighting="uniform", p_H2_ref=0.0,
+            solver_tol=1e-6, solver_maxiter=300, k_hop_scaling=1.0,
+        )
+        _t = [{"type_id": 0, "type_label": "S", "multiplicity": 1,
+               "delta_E_from_lowest_eV": 0.0, "energy_eV": 0.0}]
+        model = CoupledHERModel(
+            types=_t, transitions=[], hop_at_T={},
+            dG_ads_H={0: dG_H}, dG_ads_H2={0: dG_H2},
+            cfg=mkcfg,
+        )
+        U_grid = np.arange(-0.70, 0.02, 0.02)
+        sweep  = model.sweep_U(U_grid)
+        m      = _tf(sweep["U_grid"], sweep["J_total"])
+        return m.get("eta10_V")
+    except Exception:
+        return None
+
 def _sci(k):
     if k <= 0 or not math.isfinite(k): return '—'
     e = int(math.floor(math.log10(abs(k))))
@@ -796,6 +834,415 @@ def fig_microkinetics(cfg: dict) -> go.Figure:
     return fig
 
 
+# ── Figure 6: Linear polarisation curve ───────────────────────────────────────
+def fig_polarization(cfg: dict) -> go.Figure:
+    """Linear-scale J vs U and partial current breakdown."""
+    data = _load_microkinetics(cfg)
+
+    def _empty_pol(msg: str) -> go.Figure:
+        f = go.Figure()
+        f.add_annotation(text=msg, xref="paper", yref="paper", x=0.5, y=0.5,
+                         showarrow=False, font=dict(size=13, color="#ef4444"))
+        f.update_layout(title=dict(text="Polarisation curve (not computed)", x=0.5),
+                        template="plotly_dark", height=400,
+                        paper_bgcolor="#0d0d14")
+        return f
+
+    if data is None:
+        return _empty_pol("Run: python 075_h2_minima.py && python 08_microkinetics.py")
+
+    j_data, _, metrics, summary = data
+    U_arr = np.array(j_data["U_V"])
+    J_tot = np.array(j_data["J_total_mA_cm2"])
+    J_V   = np.array(j_data.get("J_V_mA_cm2",   np.zeros_like(U_arr)))
+    J_H   = np.array(j_data.get("J_H_mA_cm2",   np.zeros_like(U_arr)))
+    J_T   = np.array(j_data.get("J_T_mA_cm2",   np.zeros_like(U_arr)))
+
+    eta10 = metrics.get("eta10_V")
+    j0    = metrics.get("j0_mA_cm2")
+    slope = metrics.get("tafel_slope_mVdec")
+    T_K   = summary.get("T_K", 298.15)
+    mech  = summary.get("mechanism", "VHT")
+
+    fig = make_subplots(rows=1, cols=2,
+        subplot_titles=["Total current  J vs U", "Partial currents  J_i vs U"],
+        horizontal_spacing=0.12)
+
+    # ── Panel 1: J_total linear ───────────────────────────────────────────────
+    fig.add_trace(go.Scatter(
+        x=U_arr, y=J_tot, mode="lines", name="J_total",
+        line=dict(color="#10b981", width=2.5),
+        hovertemplate="U=%{x:.3f} V  J=%{y:.4f} mA/cm²<extra>J_total</extra>",
+    ), row=1, col=1)
+
+    if eta10 is not None:
+        fig.add_vline(x=-abs(eta10), line_dash="dot", line_color="#ef4444",
+                      line_width=1.5, row=1, col=1)
+        fig.add_annotation(
+            x=-abs(eta10), y=0, xref="x", yref="paper",
+            text=f"η₁₀={abs(eta10)*1000:.0f} mV", showarrow=True,
+            arrowhead=2, font=dict(size=10, color="#ef4444"),
+            ax=30, ay=-30, row=1, col=1,
+        )
+
+    if j0 is not None:
+        fig.add_hline(y=j0, line_dash="dot", line_color="#f59e0b",
+                      line_width=1, row=1, col=1,
+                      annotation_text=f" j₀={j0:.2e}",
+                      annotation_font=dict(color="#f59e0b", size=9),
+                      annotation_position="top right")
+
+    # ── Panel 2: Partial currents ─────────────────────────────────────────────
+    channels = [
+        (J_V,   "#3b82f6", "J_V  (Volmer)",    "J_V"),
+        (J_H,   "#10b981", "J_H  (Heyrovsky)", "J_H"),
+        (J_T,   "#f59e0b", "J_T  (Tafel)",     "J_T"),
+    ]
+    for arr, col, label, extra in channels:
+        pos = arr > 0
+        if pos.any():
+            fig.add_trace(go.Scatter(
+                x=U_arr[pos], y=arr[pos], mode="lines", name=label,
+                line=dict(color=col, width=1.8),
+                hovertemplate=f"U=%{{x:.3f}} V  J=%{{y:.4f}} mA/cm²<extra>{extra}</extra>",
+            ), row=1, col=2)
+
+    j0_str    = f"{j0:.2e}" if j0 else "n/a"
+    eta10_str = f"{abs(eta10)*1000:.0f} mV" if eta10 else "n/a"
+    slope_str = f"{slope:.0f} mV/dec" if slope else "n/a"
+
+    fig.update_xaxes(title_text="U vs RHE (V)", gridcolor="#1e1e35")
+    fig.update_yaxes(title_text="J (mA/cm²)", gridcolor="#1e1e35", row=1, col=1)
+    fig.update_yaxes(title_text="J (mA/cm²)", gridcolor="#1e1e35", row=1, col=2)
+    fig.update_layout(
+        title=dict(text=(
+            f"Polarisation curve ({mech}, T={T_K:.0f} K)  ·  "
+            f"j₀={j0_str}  ·  η₁₀={eta10_str}  ·  slope={slope_str}"
+        ), x=0.5),
+        template="plotly_dark", height=420,
+        legend=dict(font_size=10, bgcolor="rgba(0,0,0,.5)"),
+        margin=dict(t=80, b=60, l=70, r=20),
+        paper_bgcolor="#0d0d14", plot_bgcolor="#0d0d14",
+    )
+    return fig
+
+
+# ── Figure 7: Volcano plots ────────────────────────────────────────────────────
+def fig_volcano(cfg: dict) -> go.Figure:
+    """4-panel volcano: η₁₀ vs ΔG_H, ΔG_H₂, 2-D heatmap, ΔG_H−ΔG_H₂."""
+    mdir = Path(cfg["io"]["results_dir"]) / "microkinetics"
+
+    def _empty_vol(msg: str) -> go.Figure:
+        f = go.Figure()
+        f.add_annotation(text=msg, xref="paper", yref="paper", x=0.5, y=0.5,
+                         showarrow=False, font=dict(size=13, color="#f59e0b"))
+        f.update_layout(title=dict(text="Volcano plots (not computed)", x=0.5),
+                        template="plotly_dark", height=460,
+                        paper_bgcolor="#0d0d14")
+        return f
+
+    if not (mdir / "summary.json").is_file():
+        return _empty_vol("Run step 08 first")
+
+    try:
+        summary = load_json(mdir / "summary.json")
+    except Exception as e:
+        return _empty_vol(f"Could not load summary.json: {e}")
+
+    bep  = summary.get("bep", {})
+    T_K  = float(summary.get("T_K", 298.15))
+    rho  = float(cfg.get("microkinetics", {}).get("density", {}).get("sites_per_cm2", 1e14))
+
+    dG_H_raw  = {int(k): float(v) for k, v in summary.get("dG_ads_H_per_type",  {}).items()}
+    dG_H2_raw = {int(k): float(v) for k, v in summary.get("dG_ads_H2_per_type", {}).items()}
+
+    # load type labels
+    at_path = Path(cfg["io"]["results_dir"]) / "elementary" / "all_types.json"
+    lbl_map: dict[int, str] = {}
+    if at_path.is_file():
+        try:
+            lbl_map = {int(t["type_id"]): t.get("type_label", str(t["type_id"]))
+                       for t in load_json(at_path).get("types", [])}
+        except Exception:
+            pass
+
+    sorted_tids = sorted(dG_H_raw)
+    real_pts = []
+    for i, tid in enumerate(sorted_tids):
+        real_pts.append({
+            "label": lbl_map.get(tid, str(tid)),
+            "dG_H":  dG_H_raw[tid],
+            "dG_H2": dG_H2_raw.get(tid),
+            "color": PALETTE[i % len(PALETTE)],
+        })
+
+    valid_dGH2 = [p["dG_H2"] for p in real_pts if p["dG_H2"] is not None]
+    dGH2_mean  = float(np.mean(valid_dGH2)) if valid_dGH2 else -0.2
+    dGH_fix    = real_pts[0]["dG_H"] if real_pts else -0.018  # type A
+
+    fig = make_subplots(rows=1, cols=4,
+        subplot_titles=[
+            "η₁₀ vs ΔG_H",
+            "η₁₀ vs ΔG_H₂",
+            "η₁₀(ΔG_H, ΔG_H₂)",
+            "η₁₀ vs ΔG_H − ΔG_H₂",
+        ],
+        column_widths=[0.22, 0.22, 0.32, 0.22],
+        horizontal_spacing=0.07)
+
+    marker_kw = dict(size=11, symbol="star", line=dict(color="white", width=1.2))
+
+    # ── Panel 1: η₁₀ vs ΔG_H ─────────────────────────────────────────────────
+    dGH_sweep = np.linspace(-0.55, 0.75, 55)
+    eta1 = [_mk_eta10(x, dGH2_mean, bep, T_K, rho) for x in dGH_sweep]
+    eta1_mV = np.array([v * 1000 if v is not None else np.nan for v in eta1])
+    m1 = np.isfinite(eta1_mV)
+    fig.add_trace(go.Scatter(
+        x=dGH_sweep[m1], y=eta1_mV[m1], mode="lines", name="",
+        line=dict(color="#10b981", width=2), showlegend=False,
+        hovertemplate="ΔG_H=%{x:.3f} eV  η₁₀=%{y:.0f} mV<extra></extra>",
+    ), row=1, col=1)
+
+    for p in real_pts:
+        eta_r = _mk_eta10(p["dG_H"], p["dG_H2"] or dGH2_mean, bep, T_K, rho)
+        if eta_r is None: continue
+        fig.add_trace(go.Scatter(
+            x=[p["dG_H"]], y=[eta_r * 1000], mode="markers+text",
+            marker=dict(**marker_kw, color=p["color"]),
+            text=[p["label"]], textposition="top center",
+            textfont=dict(size=10, color=p["color"]),
+            name=p["label"], showlegend=True,
+            hovertemplate=(f"<b>{p['label']}</b>  ΔG_H={p['dG_H']:.3f} eV"
+                           f"  η₁₀={eta_r*1000:.0f} mV<extra></extra>"),
+        ), row=1, col=1)
+
+    # ── Panel 2: η₁₀ vs ΔG_H₂ ───────────────────────────────────────────────
+    dGH2_sweep = np.linspace(-0.55, 0.30, 45)
+    eta2 = [_mk_eta10(dGH_fix, x, bep, T_K, rho) for x in dGH2_sweep]
+    eta2_mV = np.array([v * 1000 if v is not None else np.nan for v in eta2])
+    m2 = np.isfinite(eta2_mV)
+    fig.add_trace(go.Scatter(
+        x=dGH2_sweep[m2], y=eta2_mV[m2], mode="lines", name="",
+        line=dict(color="#3b82f6", width=2), showlegend=False,
+        hovertemplate="ΔG_H₂=%{x:.3f} eV  η₁₀=%{y:.0f} mV<extra></extra>",
+    ), row=1, col=2)
+
+    for p in real_pts:
+        if p["dG_H2"] is None: continue
+        eta_r = _mk_eta10(p["dG_H"], p["dG_H2"], bep, T_K, rho)
+        if eta_r is None: continue
+        fig.add_trace(go.Scatter(
+            x=[p["dG_H2"]], y=[eta_r * 1000], mode="markers+text",
+            marker=dict(**marker_kw, color=p["color"]),
+            text=[p["label"]], textposition="top center",
+            textfont=dict(size=10, color=p["color"]),
+            showlegend=False,
+            hovertemplate=(f"<b>{p['label']}</b>  ΔG_H₂={p['dG_H2']:.3f} eV"
+                           f"  η₁₀={eta_r*1000:.0f} mV<extra></extra>"),
+        ), row=1, col=2)
+
+    # ── Panel 3: 2-D heatmap ──────────────────────────────────────────────────
+    n3 = 24
+    dGH_g  = np.linspace(-0.50, 0.70, n3)
+    dGH2_g = np.linspace(-0.55, 0.25, n3)
+    Z = np.full((n3, n3), np.nan)
+    for ii, gH in enumerate(dGH_g):
+        for jj, gH2 in enumerate(dGH2_g):
+            v = _mk_eta10(gH, gH2, bep, T_K, rho)
+            if v is not None:
+                Z[jj, ii] = min(v * 1000, 900.0)
+
+    fig.add_trace(go.Heatmap(
+        x=dGH_g, y=dGH2_g, z=Z,
+        colorscale="RdYlGn_r",
+        colorbar=dict(title="η₁₀<br>(mV)", len=0.65, thickness=12,
+                      x=0.79, y=0.5, tickfont=dict(size=9)),
+        zmin=0, zmax=700,
+        hovertemplate="ΔG_H=%{x:.3f}  ΔG_H₂=%{y:.3f}  η₁₀=%{z:.0f} mV<extra></extra>",
+    ), row=1, col=3)
+
+    for p in real_pts:
+        if p["dG_H2"] is None: continue
+        fig.add_trace(go.Scatter(
+            x=[p["dG_H"]], y=[p["dG_H2"]], mode="markers+text",
+            marker=dict(size=13, symbol="star", color=p["color"],
+                        line=dict(color="white", width=1.5)),
+            text=[p["label"]], textposition="top right",
+            textfont=dict(size=11, color=p["color"]),
+            showlegend=False,
+            hovertemplate=(f"<b>{p['label']}</b>  ΔG_H={p['dG_H']:.3f}"
+                           f"  ΔG_H₂={p['dG_H2']:.3f}<extra></extra>"),
+        ), row=1, col=3)
+
+    # ── Panel 4: η₁₀ vs ΔG_H − ΔG_H₂ ────────────────────────────────────────
+    d_sweep = np.linspace(-1.0, 0.5, 50)
+    # fix dG_H2 = dGH2_mean, vary d = dG_H - dG_H2  →  dG_H = d + dGH2_mean
+    eta4 = [_mk_eta10(d + dGH2_mean, dGH2_mean, bep, T_K, rho) for d in d_sweep]
+    eta4_mV = np.array([v * 1000 if v is not None else np.nan for v in eta4])
+    m4 = np.isfinite(eta4_mV)
+    fig.add_trace(go.Scatter(
+        x=d_sweep[m4], y=eta4_mV[m4], mode="lines", name="",
+        line=dict(color="#f59e0b", width=2), showlegend=False,
+        hovertemplate="ΔG_H−ΔG_H₂=%{x:.3f} eV  η₁₀=%{y:.0f} mV<extra></extra>",
+    ), row=1, col=4)
+
+    for p in real_pts:
+        if p["dG_H2"] is None: continue
+        d_real = p["dG_H"] - p["dG_H2"]
+        eta_r  = _mk_eta10(p["dG_H"], p["dG_H2"], bep, T_K, rho)
+        if eta_r is None: continue
+        fig.add_trace(go.Scatter(
+            x=[d_real], y=[eta_r * 1000], mode="markers+text",
+            marker=dict(**marker_kw, color=p["color"]),
+            text=[p["label"]], textposition="top center",
+            textfont=dict(size=10, color=p["color"]),
+            showlegend=False,
+            hovertemplate=(f"<b>{p['label']}</b>  d={d_real:.3f} eV"
+                           f"  η₁₀={eta_r*1000:.0f} mV<extra></extra>"),
+        ), row=1, col=4)
+
+    fig.update_xaxes(title_text="ΔG_H (eV)",         gridcolor="#1e1e35", row=1, col=1)
+    fig.update_xaxes(title_text="ΔG_H₂ (eV)",        gridcolor="#1e1e35", row=1, col=2)
+    fig.update_xaxes(title_text="ΔG_H (eV)",          gridcolor="#1e1e35", row=1, col=3)
+    fig.update_xaxes(title_text="ΔG_H − ΔG_H₂ (eV)", gridcolor="#1e1e35", row=1, col=4)
+    fig.update_yaxes(title_text="η₁₀ (mV)", gridcolor="#1e1e35", row=1, col=1)
+    fig.update_yaxes(title_text="η₁₀ (mV)", gridcolor="#1e1e35", row=1, col=2)
+    fig.update_yaxes(title_text="ΔG_H₂ (eV)", gridcolor="#1e1e35", row=1, col=3)
+    fig.update_yaxes(title_text="η₁₀ (mV)", gridcolor="#1e1e35", row=1, col=4)
+
+    fig.update_layout(
+        title=dict(text="Volcano plots — HER descriptors (BEP single-site model)", x=0.5),
+        template="plotly_dark", height=500,
+        legend=dict(font_size=10, bgcolor="rgba(0,0,0,.5)", x=0.01, y=0.99),
+        margin=dict(t=80, b=70, l=60, r=60),
+        paper_bgcolor="#0d0d14", plot_bgcolor="#0d0d14",
+    )
+    return fig
+
+
+# ── Figure 8: Free energy diagram ────────────────────────────────────────────
+def fig_free_energy(cfg: dict) -> go.Figure:
+    """Reaction coordinate free energy diagram for HER pathway per type."""
+    mdir = Path(cfg["io"]["results_dir"]) / "microkinetics"
+
+    def _empty_fe(msg: str) -> go.Figure:
+        f = go.Figure()
+        f.add_annotation(text=msg, xref="paper", yref="paper", x=0.5, y=0.5,
+                         showarrow=False, font=dict(size=13, color="#f59e0b"))
+        f.update_layout(title=dict(text="Free energy diagram (not computed)", x=0.5),
+                        template="plotly_dark", height=420,
+                        paper_bgcolor="#0d0d14")
+        return f
+
+    if not (mdir / "summary.json").is_file():
+        return _empty_fe("Run step 08 first")
+
+    try:
+        summary = load_json(mdir / "summary.json")
+    except Exception as e:
+        return _empty_fe(f"Could not load summary: {e}")
+
+    dG_H_all  = {int(k): float(v) for k, v in summary.get("dG_ads_H_per_type",  {}).items()}
+    dG_H2_all = {int(k): float(v) for k, v in summary.get("dG_ads_H2_per_type", {}).items()}
+    eta10_V   = summary.get("tafel_metrics", {}).get("eta10_V")
+
+    at_path = Path(cfg["io"]["results_dir"]) / "elementary" / "all_types.json"
+    lbl_map: dict[int, str] = {}
+    if at_path.is_file():
+        try:
+            lbl_map = {int(t["type_id"]): t.get("type_label", str(t["type_id"]))
+                       for t in load_json(at_path).get("types", [])}
+        except Exception:
+            pass
+
+    # Convention (CHE, U vs RHE):
+    #   G₀ = -2U   (2H⁺ + 2e⁻ + *,  both electrons at cathodic potential)
+    #   G₁ = dG_H - U   (H* after 1st electron transfer)
+    #   G₂ = dG_H2      (H₂* after 2nd electron transfer, zero potential dependence)
+    #   G₃ = 0           (H₂(g) reference)
+    def _path(dG_H, dG_H2, U):
+        return [-2.0 * U, dG_H - U, float(dG_H2), 0.0]
+
+    def _step_traces(energies, color, name, dash="solid", width=2.5, show_leg=True):
+        """Return (horizontal segments trace, diagonal connector trace)."""
+        w = 0.33
+        xs_h, ys_h = [], []
+        xs_c, ys_c = [], []
+        for i, G in enumerate(energies):
+            xs_h += [i - w, i + w, None]
+            ys_h += [G, G, None]
+        for i in range(len(energies) - 1):
+            xs_c += [i + w, i + 1 - w, None]
+            ys_c += [energies[i], energies[i + 1], None]
+        t_seg = go.Scatter(x=xs_h, y=ys_h, mode="lines", name=name,
+                           line=dict(color=color, width=width, dash=dash),
+                           showlegend=show_leg,
+                           hovertemplate=f"<b>{name}</b>  G=%{{y:.3f}} eV<extra></extra>")
+        t_con = go.Scatter(x=xs_c, y=ys_c, mode="lines", name="",
+                           line=dict(color=color, width=1.0, dash="dot"),
+                           showlegend=False, hoverinfo="skip")
+        return t_seg, t_con
+
+    fig = go.Figure()
+
+    # state x-tick positions & labels
+    state_names = ["2H⁺+2e⁻+*", "H*", "H₂*", "H₂(g)"]
+
+    # ── All types at U = −η₁₀ (working potential) ───────────────────────────
+    U_work = -abs(eta10_V) if eta10_V is not None else -0.25
+    for i, tid in enumerate(sorted(dG_H_all)):
+        dGH  = dG_H_all[tid]
+        dGH2 = dG_H2_all.get(tid)
+        if dGH2 is None:
+            continue
+        lbl   = lbl_map.get(tid, str(tid))
+        color = PALETTE[i % len(PALETTE)]
+        energies = _path(dGH, dGH2, U_work)
+        t_seg, t_con = _step_traces(energies, color,
+                                    f"{lbl}  U={U_work*1000:.0f} mV", show_leg=True)
+        fig.add_trace(t_seg)
+        fig.add_trace(t_con)
+
+    # ── Type A at U = 0 (dashed, reference) ─────────────────────────────────
+    sorted_tids = sorted(dG_H_all)
+    if sorted_tids:
+        tid_A = sorted_tids[0]
+        dGH_A  = dG_H_all[tid_A]
+        dGH2_A = dG_H2_all.get(tid_A)
+        if dGH2_A is not None:
+            lbl_A = lbl_map.get(tid_A, "A")
+            color_A = PALETTE[0]
+            t_seg0, t_con0 = _step_traces(
+                _path(dGH_A, dGH2_A, 0.0), color_A,
+                f"{lbl_A}  U=0 V", dash="dash", width=1.5, show_leg=True)
+            fig.add_trace(t_seg0)
+            fig.add_trace(t_con0)
+
+    # x-axis state labels via annotations
+    for xi, lbl in enumerate(state_names):
+        fig.add_annotation(
+            x=xi, y=-0.02, xref="x", yref="paper",
+            text=lbl, showarrow=False, yanchor="top",
+            font=dict(size=10, color="#9ca3af"),
+        )
+
+    U_label = f"U = {U_work*1000:.0f} mV" if eta10_V else "U = −250 mV"
+    fig.update_layout(
+        title=dict(text=f"Free energy diagram — HER pathway  ({U_label})", x=0.5),
+        xaxis=dict(title="Reaction coordinate", tickmode="array",
+                   tickvals=list(range(len(state_names))),
+                   ticktext=state_names, gridcolor="#1e1e35",
+                   range=[-0.6, 3.6]),
+        yaxis=dict(title="ΔG (eV)", zeroline=True, zerolinecolor="#3a3a5c",
+                   zerolinewidth=1, gridcolor="#1e1e35"),
+        template="plotly_dark", height=460,
+        legend=dict(font_size=10, bgcolor="rgba(0,0,0,.5)", x=0.01, y=0.99),
+        margin=dict(t=70, b=80, l=70, r=20),
+        paper_bgcolor="#0d0d14", plot_bgcolor="#0d0d14",
+    )
+    return fig
+
+
 # ── HTML assembly ──────────────────────────────────────────────────────────────
 def write_html(figs, meta, out_path):
     sc_map = {'computed':('#10b981','live NEP data'),
@@ -813,28 +1260,72 @@ def write_html(figs, meta, out_path):
         parts.append(f'<div style="max-width:960px;margin:0 auto 28px">{html}</div>')
 
     header = (
-        f'<div style="max-width:960px;margin:0 auto;padding:20px 16px 0;'
+        f'<div id="hdr" style="max-width:960px;margin:0 auto;padding:20px 16px 0;'
         f'font-family:Courier New,monospace">'
         f'<div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">'
-        f'<b style="font-size:17px;color:#e8e8f0">'
+        f'<b id="hdr-title" style="font-size:17px;color:#e8e8f0">'
         f'{meta.get("cluster","cluster")} — H surface diffusion</b>'
         f'<span style="font-size:9px;padding:2px 8px;border-radius:3px;'
-        f'background:{sc}22;color:{sc};border:1px solid {sc}55">{st}</span></div>'
-        f'<div style="font-size:11px;color:#5a5a80;margin-bottom:12px">'
+        f'background:{sc}22;color:{sc};border:1px solid {sc}55">{st}</span>'
+        f'<button id="themeBtn" onclick="toggleTheme()" title="Toggle light/dark theme" '
+        f'style="margin-left:auto;background:transparent;border:1px solid #3a3a5c;'
+        f'color:#9ca3af;border-radius:4px;padding:3px 10px;cursor:pointer;'
+        f'font-size:14px;line-height:1">☀</button></div>'
+        f'<div id="hdr-sub" style="font-size:11px;color:#5a5a80;margin-bottom:12px">'
         f'generated {meta.get("generated","")} · '
         f'k_HER = {meta.get("k_HER",4000.):.0e} s⁻¹ ({meta.get("k_HER_label","")}) · '
         f'{len(meta.get("sources",[]))} pipeline files loaded · '
         f'to refresh: python 06_visualize.py</div>'
-        f'<div style="height:1px;background:#1e1e35;margin-bottom:8px"></div></div>'
+        f'<div id="hdr-sep" style="height:1px;background:#1e1e35;margin-bottom:8px"></div>'
+        f'</div>'
     )
+
+    theme_js = """
+<script>
+var _dark = true;
+function toggleTheme() {
+    _dark = !_dark;
+    var bg      = _dark ? '#0d0d14' : '#ffffff';
+    var plotBg  = _dark ? '#0d0d14' : '#f9fafb';
+    var grid    = _dark ? '#1e1e35' : '#d1d5db';
+    var txtCol  = _dark ? '#e8e8f0' : '#111827';
+    var subCol  = _dark ? '#5a5a80' : '#6b7280';
+    var sepCol  = _dark ? '#1e1e35' : '#e5e7eb';
+    var zeroCol = _dark ? '#3a3a5c' : '#9ca3af';
+    document.body.style.background = bg;
+    document.getElementById('themeBtn').textContent = _dark ? '\u2600' : '\u263e';
+    document.getElementById('themeBtn').style.borderColor = _dark ? '#3a3a5c' : '#d1d5db';
+    document.getElementById('hdr-title').style.color = txtCol;
+    document.getElementById('hdr-sub').style.color   = subCol;
+    document.getElementById('hdr-sep').style.background = sepCol;
+    var axKeys = ['xaxis','xaxis2','xaxis3','xaxis4','xaxis5','xaxis6','xaxis7','xaxis8',
+                  'yaxis','yaxis2','yaxis3','yaxis4','yaxis5','yaxis6','yaxis7','yaxis8'];
+    var axUpd  = {};
+    axKeys.forEach(function(k){ axUpd[k+'.gridcolor']=grid; axUpd[k+'.linecolor']=grid; });
+    var sceneUpd = {};
+    ['scene','scene2','scene3'].forEach(function(s){
+        ['xaxis','yaxis','zaxis'].forEach(function(a){
+            sceneUpd[s+'.'+a+'.gridcolor']       = grid;
+            sceneUpd[s+'.'+a+'.backgroundcolor'] = plotBg;
+        });
+        sceneUpd[s+'.bgcolor'] = plotBg;
+    });
+    var upd = Object.assign({paper_bgcolor:bg, plot_bgcolor:plotBg,
+                             'font.color':txtCol}, axUpd, sceneUpd);
+    document.querySelectorAll('[id^="viz"]').forEach(function(el){
+        try { Plotly.relayout(el, upd); } catch(e) {}
+    });
+}
+</script>
+"""
 
     full = (
         '<!DOCTYPE html><html lang="en"><head>'
         '<meta charset="UTF-8">'
         f'<title>H-diffusion — {meta.get("cluster","")}</title>'
-        '<style>body{background:#0d0d14;margin:0;padding:0}</style>'
+        '<style>body{background:#0d0d14;margin:0;padding:0;transition:background .25s}</style>'
         '</head><body>'
-        + header + ''.join(parts)
+        + header + ''.join(parts) + theme_js
         + '</body></html>'
     )
     out_path.write_text(full, encoding='utf-8')
@@ -860,10 +1351,16 @@ def main():
     f4 = fig_sites_3d(cfg)
     log.info("building microkinetics figure...")
     f5 = fig_microkinetics(cfg)
+    log.info("building polarisation curve...")
+    f6 = fig_polarization(cfg)
+    log.info("building volcano plots (BEP sweep)...")
+    f7 = fig_volcano(cfg)
+    log.info("building free energy diagram...")
+    f8 = fig_free_energy(cfg)
 
     out_dir  = ensure_dir(Path(cfg['io']['results_dir']) / 'report')
     out_path = out_dir / 'dashboard.html'
-    size     = write_html([f1, f2, f3, f4, f5], viz, out_path)
+    size     = write_html([f1, f2, f3, f4, f5, f6, f7, f8], viz, out_path)
     log.info("dashboard: %s  (%d KB)", out_path, size // 1024)
     log.info("open:  file://%s", out_path.resolve())
 

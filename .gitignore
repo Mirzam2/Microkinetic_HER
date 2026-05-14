@@ -14,9 +14,10 @@ env/
 results/
 results_*/
 
-# Data files (large binary/text)
+# Data files (large binary/text) — keep Mo6S8.xyz template
 data/*.txt
 data/*.xyz
+!data/Mo6S8.xyz
 *.npz
 
 # Jupyter checkpoints

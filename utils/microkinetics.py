@@ -696,3 +696,71 @@ class CoupledHERModel:
             "coverages": coverages,
             "states":  results,
         }
+
+    def per_type_rates(self, state: dict) -> dict:
+        """
+        Per-type elementary rate decomposition at a solved steady state.
+
+        Returns dict with keys indexed by type_label (str):
+          r_Vf[a]        = kVf[a] * theta_star[a]           Volmer forward (H adsorption)
+          r_Vb[a]        = kVb[a] * theta_H[a]              Volmer backward
+          r_Hf[a]        = kHf[a] * theta_H[a]              Heyrovsky forward
+          r_Hb[a]        = kHb[a] * theta_H2[a]             Heyrovsky backward
+          r_des[a]       = kDf[a] * theta_H2[a]             H₂* desorption
+          r_diff_out[a]  net diffusion flux leaving site a   (positive = outflow)
+          r_diff_in[a]   net diffusion flux entering site a  (positive = inflow)
+        All rates in s⁻¹ (per site, not per cm²).
+        """
+        U   = state["U"]
+        fH  = np.array(state["theta_H"])
+        fH2 = np.array(state["theta_H2"])
+        fS  = np.maximum(np.array(state["theta_star"]), 0.0)
+
+        rates = self._rates_at_U(U)
+
+        r_Vf  = np.zeros(self.N)
+        r_Vb  = np.zeros(self.N)
+        r_Hf  = np.zeros(self.N)
+        r_Hb  = np.zeros(self.N)
+        r_des = np.zeros(self.N)
+        # gross (one-way) hop fluxes
+        r_hop_out = np.zeros(self.N)   # total H leaving this type
+        r_hop_in  = np.zeros(self.N)   # total H arriving at this type
+
+        for i, tid in enumerate(self.ids):
+            kVf = rates[f"kVf_{tid}"]
+            kVb = rates[f"kVb_{tid}"]
+            kHf = rates[f"kHf_{tid}"]
+            kHb = rates[f"kHb_{tid}"]
+            kDf = rates[f"kDf_{tid}"]
+            r_Vf[i]  = kVf * fS[i]
+            r_Vb[i]  = kVb * fH[i]
+            r_Hf[i]  = kHf * fH[i]
+            r_Hb[i]  = kHb * fH2[i]
+            r_des[i] = kDf * fH2[i]
+
+        for ia, ib, m_abc, kf, kb in self.hop_edges:
+            gross_fwd = m_abc * kf * fH[ia] * fS[ib]  # ia → ib
+            gross_bwd = m_abc * kb * fH[ib] * fS[ia]  # ib → ia
+            r_hop_out[ia] += gross_fwd   # H leaving ia via forward
+            r_hop_in[ib]  += gross_fwd   # H arriving at ib via forward
+            r_hop_out[ib] += gross_bwd   # H leaving ib via backward
+            r_hop_in[ia]  += gross_bwd   # H arriving at ia via backward
+
+        labels = [self.types[i].get("type_label", str(self.ids[i])) for i in range(self.N)]
+        out: dict = {}
+        for i, lbl in enumerate(labels):
+            out[lbl] = {
+                "r_Vf":      float(r_Vf[i]),
+                "r_Vb":      float(r_Vb[i]),
+                "r_Hf":      float(r_Hf[i]),
+                "r_Hb":      float(r_Hb[i]),
+                "r_des":     float(r_des[i]),
+                "r_hop_out": float(r_hop_out[i]),   # gross outflow
+                "r_hop_in":  float(r_hop_in[i]),    # gross inflow
+                "r_diff_net": float(r_hop_out[i] - r_hop_in[i]),  # net (for balance check)
+                "theta_H":   float(fH[i]),
+                "theta_H2":  float(fH2[i]),
+                "theta_star": float(fS[i]),
+            }
+        return out
