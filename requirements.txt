@@ -1,0 +1,16 @@
+# Core scientific stack
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+
+# ASE — atoms, NEB, BFGS
+ase>=3.22
+
+# YAML config
+pyyaml>=6.0
+
+# NEP calculator (calorine wraps GPUMD's CPUNEP/GPUNEP)
+calorine>=2.0
+
+# Interactive dashboard (embeds JS inline, no CDN needed)
+plotly>=5.0

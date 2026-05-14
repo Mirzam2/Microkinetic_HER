@@ -1,0 +1,20 @@
+[project]
+name = "h-diffusion-microkinetics"
+version = "0.1.0"
+description = "H surface-diffusion + HER microkinetics pipeline for Mo-S nanoclusters"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "matplotlib>=3.7",
+    "ase>=3.22",
+    "pyyaml>=6.0",
+    "calorine>=2.0",
+    "plotly>=5.0",
+]
+
+[project.optional-dependencies]
+dev = ["ipython", "jupyter"]
+
+[tool.uv]
+dev-dependencies = []

@@ -17,8 +17,28 @@ is validated.
 
 ## Installation
 
+**Recommended — with `uv` (single command, creates `.venv` automatically):**
+
 ```bash
-pip install ase numpy scipy pyyaml matplotlib plotly calorine
+# Install uv once (if not already installed)
+curl -LsSf https://astral.sh/uv/install.sh | sh   # Linux/macOS/HPC
+# or on Windows:
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# Clone + install
+git clone https://github.com/Mirzam2/h-diffusion-microkinetics.git
+cd h-diffusion-microkinetics
+uv sync                  # creates .venv and installs all dependencies
+uv run python smoke_test.py   # verify
+```
+
+**Classic pip + venv:**
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Linux/macOS/HPC
+# or: .venv\Scripts\activate     # Windows
+pip install -r requirements.txt
 ```
 
 | Package | Role |
@@ -30,7 +50,8 @@ pip install ase numpy scipy pyyaml matplotlib plotly calorine
 | `matplotlib` | Per-site kinetics PNG output |
 
 > **HPC note:** `plotly` embeds JS inline — dashboard works without internet.
-> For GPU NEP evaluation set `nep.device: cuda` in `config.yaml` (Tesla V100 only worthwhile for >50 atoms).
+> For GPU NEP set `nep.device: cuda` in `config.yaml` (V100 only worthwhile for >50 atoms).
+> `uv` works on HPC login nodes without root — no conda/module needed.
 
 ---
 
