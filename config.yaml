@@ -5,13 +5,13 @@
 
 nep:
   # Path to the trained NEP potential file (txt format, NEP v4)
-  potential_file: "data/nep.txt"
+  potential_file: "/home/hubble/egor/Diffusion_Mo_S/Potentials/nep_after_AL.txt"
   # 'cpu' is faster than 'gpu' for tiny clusters (<50 atoms) due to launch overhead
   device: "cpu"
 
 geometry:
   # Pre-relaxed bare cluster, any ASE-readable format (xyz, vasp, cif, ...)
-  cluster_file: "data/Mo6S8.xyz"
+  cluster_file: "data/Mo3S13.xyz"
   # Vacuum padding around cluster (Å). 15 Å is plenty for short-range NEP.
   vacuum: 15.0
 
@@ -47,10 +47,13 @@ graph:
 
 orbits:
   # Two minima are members of the same symmetry orbit if their NEP
-  # energies match within this tolerance. NEP-cluster artefacts of
-  # ~10^-6 eV are well below this threshold while different physical
-  # types differ by >10 meV.
-  energy_tol_eV: 0.005
+  # energies match within this tolerance (chain-greedy: gap between
+  # consecutive sorted energies must not exceed this).
+  # 0.5 meV is calibrated to Mo3S13 + Mo6S8:
+  #   - within true orbit: consecutive gaps < 0.022 meV (Mo6S8) / 0.1 meV (Mo3S13)
+  #   - between adjacent distinct types: gaps > 2.3 meV (Mo3S13)
+  # Do NOT raise above 2 meV or different geometric types get merged.
+  energy_tol_eV: 0.0005
   # Filter for endohedral / artefact sites: any minimum with H closer to
   # cluster centre than this is dropped before classification.
   min_distance_from_centre: 2.5
@@ -82,7 +85,7 @@ neb:
   # Number of NEB paths to run in parallel (ProcessPoolExecutor).
   # 0 = auto-detect (os.cpu_count()). Tip: set OMP_NUM_THREADS so that
   # n_workers * OMP_NUM_THREADS <= total CPU cores on the node.
-  n_workers: 0
+  n_workers: 4
 
 vibrations:
   delta: 0.001
@@ -126,22 +129,30 @@ microkinetics:
   enabled: true
   mechanism: "VHT"            # V | VH | VHT
   T_K: 298.15
-  U_min: -0.5
-  U_max:  0.1
+  # U is electrode potential vs RHE in volts (CHE convention).
+  # Experimental eta_exp measured vs RHE at pH=0; no SHE<->RHE conversion required.
+  U_min: -0.5                 # vs RHE
+  U_max:  0.1                 # vs RHE
   U_step: 0.01
   bep:
-    G0_V_eV:   0.7
-    G0_H_eV:   0.7
-    G0_T_eV:   0.7
+    G0_V_eV:   0.7    # Volmer intrinsic barrier; Skulason et al. JPCC 2010, 114, 18182 (Pt(111) ~ 0.69 eV)
+    G0_H_eV:   0.7    # Heyrovsky intrinsic barrier; typically parameterized similarly to Volmer
+    G0_T_eV:   0.85   # Tafel intrinsic barrier; Skulason et al. JPCC 2010, 114, 18182 (Pt(111) 1 ML).
+                      # For MoS2 Mo-edge GC-DFT: 0.8-1.2 eV; 0.85 is the lower bound.
     G0_des_eV: 0.0   # H2* desorption has no intrinsic barrier (physisorption -> gas)
     alpha: 0.5
     nu_invs: 1.0e13
   corrections:
-    corr_H_eV:  0.24
-    corr_H2_eV: 0.10
+    mode: "manual"     # "manual" (varying corr_H/corr_H2) | "explicit" (NEP-computed ZPE + literature T*S)
+    manual:
+      corr_H_eV:  0.24
+      corr_H2_eV: 0.10
+    explicit:
+      T_S_H2_gas_eV: 0.404      # NIST CCCBDB, ideal gas H2 at 298 K, 1 bar (translational + rotational entropy)
+      include_surface_vib_S: false  # add vibrational entropy of H* / H2* on surface from Hessians (usually <50 meV)
   density:
     sites_per_cm2: 1.0e14
-  weighting: "multiplicity"   # multiplicity | uniform
+  weighting: "multiplicity"   # multiplicity | uniform | boltzmann (diagnostic; double-counts thermo with QSSA)
   p_H2_ref: 0.0
   solver:
     method: "least_squares"
@@ -154,5 +165,5 @@ microkinetics:
     enabled: false            # Wigner tunneling correction for hop rates; uses saddle imag freq
 
 io:
-  results_dir: "results_new_potential/results_Mo6S8_fix"
+  results_dir: "results_al_potential/results_Mo3S13"
   log_level: "INFO"

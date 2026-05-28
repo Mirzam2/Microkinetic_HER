@@ -240,6 +240,21 @@ def vineyard_prefactor(min_freqs: np.ndarray,
     return nu0, diagnostics
 
 
+def zpe_from_freqs_cm(freqs_cm: np.ndarray,
+                      imag_threshold_cm: float = 30.0,
+                      zero_threshold_cm: float = 50.0) -> float:
+    """Zero-point energy in eV from frequencies in cm^-1.
+
+    Sums hv/2 over real positive modes (filters imag + zero modes via the
+    same thresholds used elsewhere in this module so the count matches the
+    Vineyard prefactor logic).
+    """
+    real_pos = freqs_cm[freqs_cm > zero_threshold_cm]
+    # h*c in eV*cm = 1.23984e-4 eV*cm
+    hc_eV_cm = 1.2398419843320e-4
+    return float(0.5 * hc_eV_cm * real_pos.sum())
+
+
 def rate_from_TST(nu0_invs: float, Ea_eV: float, T: float) -> float:
     """k = nu0 * exp(-Ea / kT)"""
     kT = units.kB * T
@@ -348,12 +363,61 @@ def main():
     log.info("Have representative geometries for %d / %d types",
              len(rep_atoms), n_types)
 
+    # ------ Bare-cluster Hessian (required for explicit corrections mode) ------
+    # Computed here for every run regardless of corrections.mode so that the
+    # cache is present whenever the user wants to switch modes. Cheap relative
+    # to the saddle Hessians.
+    bare_xyz = res / "minima" / "reference_bare.xyz"
+    type_zpe: dict[int, float] = {}
+    if bare_xyz.is_file():
+        bare_atoms = read(bare_xyz)
+        f_bare, _ = analyse_geometry(
+            bare_atoms, "bare_cluster",
+            expected_imag=0, cfg=cfg, out_dir=out_dir,
+        )
+        zpe_bare = zpe_from_freqs_cm(
+            f_bare, imag_thr, zero_thr,
+        )
+        np.savez(out_dir / "bare_cluster.npz",
+                 freqs=f_bare, zpe_eV=zpe_bare)
+        log.info("Bare-cluster ZPE = %.4f eV (from %s)",
+                 zpe_bare, bare_xyz)
+    else:
+        log.warning("reference_bare.xyz not found at %s; "
+                    "explicit corrections mode in step 8 will fail.", bare_xyz)
+
     for tid in sorted(rep_atoms):
         f, _ = analyse_geometry(
             rep_atoms[tid], f"type_{tid:02d}",
             expected_imag=0, cfg=cfg, out_dir=out_dir,
         )
         type_freqs[tid] = f
+        type_zpe[tid] = zpe_from_freqs_cm(f, imag_thr, zero_thr)
+
+    # ------ Hessians for cluster+H2 per type (explicit-mode corrections) ------
+    # Each results/h2_minima/type_<label>_h2.xyz is a relaxed H2* config.
+    # Computing here ensures ZPE is available for both manual and explicit modes.
+    h2_min_dir = res / "h2_minima"
+    type_h2_zpe: dict[int, float] = {}
+    if h2_min_dir.is_dir():
+        # Map type_id -> type_label so we can find type_<label>_h2.xyz files
+        label_by_tid = {int(t["type_id"]): str(t["type_label"]) for t in types}
+        for tid, label in label_by_tid.items():
+            xyz = h2_min_dir / f"type_{label}_h2.xyz"
+            if not xyz.is_file():
+                continue
+            try:
+                atoms_h2 = read(xyz)
+            except Exception as exc:
+                log.warning("Failed to read %s: %s", xyz, exc)
+                continue
+            f_h2, _ = analyse_geometry(
+                atoms_h2, f"type_{tid:02d}_h2",
+                expected_imag=0, cfg=cfg, out_dir=out_dir,
+            )
+            type_h2_zpe[tid] = zpe_from_freqs_cm(f_h2, imag_thr, zero_thr)
+        if type_h2_zpe:
+            log.info("Computed ZPE(cluster+H2) for %d types", len(type_h2_zpe))
 
     # ------ Hessian for each elementary saddle ------
     elem_index = load_json(elem_neb_dir / "index.json")
@@ -480,6 +544,8 @@ def main():
         "n_skipped_barrier": n_skipped_barrier,
         "n_skipped_vibrations": n_skipped_vibrations,
         "temperatures_K": cfg["analysis"]["temperatures"],
+        "type_zpe_eV":    {str(tid): v for tid, v in type_zpe.items()},
+        "type_h2_zpe_eV": {str(tid): v for tid, v in type_h2_zpe.items()},
         "transitions": detailed,
     }, out_dir / "summary.json")
 

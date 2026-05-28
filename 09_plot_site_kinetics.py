@@ -180,15 +180,19 @@ def main() -> None:
         compute_h2_gas_reference,
     )
     h2_cache     = base_dir / "h2_minima" / "h2_gas.json"
-    h2_gas_E     = compute_h2_gas_reference(cfg["nep"]["potential_file"],
-                                             cfg["nep"]["device"], h2_cache)
+    h2_gas_E     = float(compute_h2_gas_reference(cfg["nep"]["potential_file"],
+                                                   cfg["nep"]["device"], h2_cache)["E_h2_gas_eV"])
     h2_minima    = load_json(base_dir / "h2_minima" / "summary.json")
 
     # ── build model ────────────────────────────────────────────────────────────
     mkcfg     = MicrokineticsConfig.from_cfg(cfg)
     T_K       = mkcfg.T_K
-    dG_ads_H  = compute_dG_ads_H(all_types, E_bare, h2_gas_E, mkcfg.corr_H_eV)
-    dG_ads_H2 = compute_dG_ads_H2(h2_minima, E_bare, h2_gas_E, mkcfg.corr_H2_eV)
+    # Site-kinetics visualization uses manual corrections only (the
+    # explicit-mode path lives in 08_microkinetics.py).
+    dG_ads_H  = compute_dG_ads_H(all_types, E_bare, h2_gas_E,
+                                 mode="manual", corr_H=mkcfg.corr_H_eV)
+    dG_ads_H2 = compute_dG_ads_H2(h2_minima, E_bare, h2_gas_E,
+                                  mode="manual", corr_H2=mkcfg.corr_H2_eV)
     hop_at_T  = build_hop_table(vibs_summary, transitions, T_K)
 
     model = CoupledHERModel(

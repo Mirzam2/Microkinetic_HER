@@ -52,10 +52,14 @@ class MicrokineticsConfig:
     G0_des_eV: float
     alpha: float
     nu_invs: float
-    corr_H_eV: float
-    corr_H2_eV: float
+    # corrections: two modes
+    corrections_mode: str   # "manual" | "explicit"
+    corr_H_eV: float        # manual mode: corr_H_eV
+    corr_H2_eV: float       # manual mode: corr_H2_eV
+    T_S_H2_gas_eV: float    # explicit mode: T*S(H2,g) ideal gas at T,p (literature)
+    include_surface_vib_S: bool  # explicit mode: include vib entropy of H*/H2* on surface
     sites_per_cm2: float
-    weighting: str        # "multiplicity" | "uniform"
+    weighting: str          # "multiplicity" | "uniform" | "boltzmann"
     p_H2_ref: float
     solver_tol: float
     solver_maxiter: int
@@ -67,6 +71,27 @@ class MicrokineticsConfig:
         bep = mk["bep"]
         cor = mk["corrections"]
         sol = mk["solver"]
+
+        # Support both legacy flat layout (corr_H_eV at top of cor) and new nested layout.
+        if "mode" in cor:
+            mode = str(cor["mode"]).lower()
+            manual = cor.get("manual", {})
+            explicit = cor.get("explicit", {})
+            corr_H = float(manual.get("corr_H_eV", 0.0))
+            corr_H2 = float(manual.get("corr_H2_eV", 0.0))
+            T_S_H2 = float(explicit.get("T_S_H2_gas_eV", 0.404))
+            include_vib_S = bool(explicit.get("include_surface_vib_S", False))
+        else:
+            # Legacy: flat manual values, no explicit mode possible
+            mode = "manual"
+            corr_H = float(cor.get("corr_H_eV", 0.0))
+            corr_H2 = float(cor.get("corr_H2_eV", 0.0))
+            T_S_H2 = 0.404
+            include_vib_S = False
+
+        if mode not in ("manual", "explicit"):
+            raise ValueError(f"corrections.mode must be 'manual' or 'explicit', got {mode!r}")
+
         return cls(
             mechanism      = mk["mechanism"],
             T_K            = float(mk["T_K"]),
@@ -76,8 +101,11 @@ class MicrokineticsConfig:
             G0_des_eV      = float(bep["G0_des_eV"]),
             alpha          = float(bep["alpha"]),
             nu_invs        = float(bep["nu_invs"]),
-            corr_H_eV      = float(cor["corr_H_eV"]),
-            corr_H2_eV     = float(cor["corr_H2_eV"]),
+            corrections_mode      = mode,
+            corr_H_eV             = corr_H,
+            corr_H2_eV            = corr_H2,
+            T_S_H2_gas_eV         = T_S_H2,
+            include_surface_vib_S = include_vib_S,
             sites_per_cm2  = float(mk["density"]["sites_per_cm2"]),
             weighting      = mk.get("weighting", "multiplicity"),
             p_H2_ref       = float(mk.get("p_H2_ref", 0.0)),
@@ -90,14 +118,26 @@ class MicrokineticsConfig:
 # ── H2 gas reference ──────────────────────────────────────────────────────────
 
 def compute_h2_gas_reference(potential_file: str, device: str,
-                              cache_path: Path) -> float:
-    """Relax isolated H2 in a vacuum box, cache result, return E in eV."""
+                              cache_path: Path,
+                              compute_zpe: bool = False) -> dict:
+    """Relax isolated H2 in a vacuum box, cache E (and optionally ZPE).
+
+    Returns dict with keys: E_h2_gas_eV, optionally zpe_eV.
+    Backwards compatible: callers asking for energy only still work via
+    the returned dict; legacy float return removed but cache file format
+    preserved.
+    """
     cache_path = Path(cache_path)
     if cache_path.is_file():
         with open(cache_path) as f:
             data = json.load(f)
-        log.info("H2 gas reference from cache: %.6f eV", data["E_h2_gas_eV"])
-        return float(data["E_h2_gas_eV"])
+        if compute_zpe and "zpe_eV" not in data:
+            log.info("H2 gas cache missing zpe_eV; recomputing ZPE.")
+        else:
+            log.info("H2 gas reference from cache: E=%.6f eV%s",
+                     data["E_h2_gas_eV"],
+                     f"  ZPE={data['zpe_eV']:.4f} eV" if "zpe_eV" in data else "")
+            return data
 
     from ase import Atoms
     from ase.optimize import BFGS
@@ -114,18 +154,56 @@ def compute_h2_gas_reference(potential_file: str, device: str,
     opt.run(fmax=0.01, steps=300)
     E = float(h2.get_potential_energy())
 
+    data = {"E_h2_gas_eV": E}
+
+    if compute_zpe:
+        # Finite-difference Hessian on the 2-atom H2 molecule (free in vacuum).
+        # Diagonalize, take real positive modes, sum hv/2 in eV.
+        from ase.vibrations import Vibrations
+        import tempfile, os, shutil
+        h2.set_constraint()  # remove FixCom for vibration analysis
+        tmpdir = tempfile.mkdtemp(prefix="h2_vib_")
+        try:
+            vib = Vibrations(h2, name=os.path.join(tmpdir, "vib"))
+            vib.run()
+            freqs_eV = vib.get_energies()  # complex array, eV
+            # Keep real positive modes (stretch ~ 0.54 eV for H2)
+            real_pos = np.array([float(np.real(f)) for f in freqs_eV
+                                  if np.imag(f) == 0.0 and np.real(f) > 0.0])
+            zpe = float(0.5 * real_pos.sum())
+            data["zpe_eV"] = zpe
+            log.info("H2 gas ZPE computed: %.4f eV  (from %d real modes)", zpe, len(real_pos))
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with open(cache_path, "w") as f:
-        json.dump({"E_h2_gas_eV": E}, f, indent=2)
+        json.dump(data, f, indent=2)
     log.info("H2 gas reference computed: %.6f eV  → %s", E, cache_path)
-    return E
+    return data
 
 
 # ── adsorption free energies ──────────────────────────────────────────────────
 
 def compute_dG_ads_H(types: list[dict], E_bare: float,
-                     E_H2_gas: float, corr_H: float) -> dict[int, float]:
-    """dG_ads_H[type_id] = E[cluster+H] - E_bare - 0.5*E[H2(g)] + corr_H."""
+                     E_H2_gas: float,
+                     *,
+                     mode: str = "manual",
+                     corr_H: float = 0.0,
+                     zpe_bare_eV: float | None = None,
+                     zpe_H2_gas_eV: float | None = None,
+                     zpe_cluster_H_per_type: dict[int, float] | None = None,
+                     T_S_H2_gas_eV: float = 0.404) -> dict[int, float]:
+    """ΔG_ads_H[type_id].
+
+    manual:
+      = E(cluster+H) - E_bare - 0.5*E_H2_gas + corr_H
+
+    explicit:
+      = E(cluster+H) - E_bare - 0.5*E_H2_gas
+        + (ZPE(cluster+H) - ZPE(cluster_bare) - 0.5*ZPE(H2_gas))
+        + 0.5 * T*S(H2_gas)
+    """
     out = {}
     for t in types:
         tid = int(t["type_id"])
@@ -133,25 +211,85 @@ def compute_dG_ads_H(types: list[dict], E_bare: float,
         if E_ch is None:
             log.warning("type %s has no energy_eV, skipping", t.get("type_label"))
             continue
-        out[tid] = float(E_ch) - E_bare - 0.5 * E_H2_gas + corr_H
+        base = float(E_ch) - E_bare - 0.5 * E_H2_gas
+        if mode == "manual":
+            out[tid] = base + corr_H
+        elif mode == "explicit":
+            if zpe_bare_eV is None or zpe_H2_gas_eV is None or zpe_cluster_H_per_type is None:
+                raise ValueError(
+                    "compute_dG_ads_H(mode='explicit') requires zpe_bare_eV, "
+                    "zpe_H2_gas_eV, and zpe_cluster_H_per_type."
+                )
+            zpe_ch = zpe_cluster_H_per_type.get(tid)
+            if zpe_ch is None:
+                log.warning("type %s missing ZPE(cluster+H); skipping", t.get("type_label"))
+                continue
+            dZPE = float(zpe_ch) - float(zpe_bare_eV) - 0.5 * float(zpe_H2_gas_eV)
+            out[tid] = base + dZPE + 0.5 * float(T_S_H2_gas_eV)
+        else:
+            raise ValueError(f"Unknown corrections mode: {mode!r}")
     return out
 
 
 def compute_dG_ads_H2(h2_minima: list[dict], E_bare: float,
-                      E_H2_gas: float, corr_H2: float) -> dict[int, float]:
-    """dG_ads_H2[type_id] = E[cluster+H2] - E_bare - E[H2(g)] + corr_H2."""
+                      E_H2_gas: float,
+                      *,
+                      mode: str = "manual",
+                      corr_H2: float = 0.0,
+                      zpe_bare_eV: float | None = None,
+                      zpe_H2_gas_eV: float | None = None,
+                      zpe_cluster_H2_per_type: dict[int, float] | None = None,
+                      T_S_H2_gas_eV: float = 0.404) -> dict[int, float]:
+    """ΔG_ads_H2[type_id].
+
+    manual:
+      = E(cluster+H2) - E_bare - E_H2_gas + corr_H2
+
+    explicit:
+      = E(cluster+H2) - E_bare - E_H2_gas
+        + (ZPE(cluster+H2) - ZPE(cluster_bare) - ZPE(H2_gas))
+        + T*S(H2_gas)
+
+    H2_DISSOCIATED: excluded (H-H bond broke → not a valid H2* state).
+    H2_DESORBED_DURING_RELAX: treated as thermoneutral adsorption → dG = correction only.
+    """
     out = {}
     for entry in h2_minima:
-        tid = int(entry["type_id"])
-        if entry.get("flags") and any(
-            f in ("H2_DISSOCIATED", "H2_DESORBED_DURING_RELAX")
-            for f in entry["flags"]
-        ):
+        tid   = int(entry["type_id"])
+        flags = entry.get("flags") or []
+        if "H2_DISSOCIATED" in flags:
             continue
         E_ch2 = entry.get("E_cluster_H2_eV")
         if E_ch2 is None:
             continue
-        out[tid] = float(E_ch2) - E_bare - E_H2_gas + corr_H2
+
+        desorbed = "H2_DESORBED_DURING_RELAX" in flags
+
+        if mode == "manual":
+            if desorbed:
+                out[tid] = float(corr_H2)
+            else:
+                out[tid] = float(E_ch2) - E_bare - E_H2_gas + corr_H2
+        elif mode == "explicit":
+            if zpe_bare_eV is None or zpe_H2_gas_eV is None or zpe_cluster_H2_per_type is None:
+                raise ValueError(
+                    "compute_dG_ads_H2(mode='explicit') requires zpe_bare_eV, "
+                    "zpe_H2_gas_eV, and zpe_cluster_H2_per_type."
+                )
+            if desorbed:
+                # H2 left the cluster: ZPE(cluster+H2) ≈ ZPE(bare) + ZPE(H2_gas),
+                # so ΔZPE ≈ 0; only the gas-phase entropy contribution survives.
+                out[tid] = float(T_S_H2_gas_eV)
+            else:
+                zpe_ch2 = zpe_cluster_H2_per_type.get(tid)
+                if zpe_ch2 is None:
+                    log.warning("type %s missing ZPE(cluster+H2); skipping", tid)
+                    continue
+                dZPE = float(zpe_ch2) - float(zpe_bare_eV) - float(zpe_H2_gas_eV)
+                base = float(E_ch2) - E_bare - E_H2_gas
+                out[tid] = base + dZPE + float(T_S_H2_gas_eV)
+        else:
+            raise ValueError(f"Unknown corrections mode: {mode!r}")
     return out
 
 
@@ -392,7 +530,12 @@ class CoupledHERModel:
                 self.tafel_pairs.append((ia, ib, m_abc, igamma))
 
     def _rates_at_U(self, U: float) -> dict:
-        """Return per-type BEP rate constants and Tafel rates at given U."""
+        """Return per-type BEP rate constants and Tafel rates at given U.
+
+        U is the electrode potential vs RHE in volts (CHE convention).
+        Experiment-side: eta_exp measured vs RHE at pH=0; no SHE<->RHE
+        conversion is required.
+        """
         cfg = self.cfg
         out: dict[str, Any] = {}
 
@@ -591,6 +734,19 @@ class CoupledHERModel:
         total_m = sum(self.mults[tid] for tid in self.ids)
         if cfg.weighting == "multiplicity":
             w = np.array([self.mults[tid] / total_m for tid in self.ids])
+        elif cfg.weighting == "boltzmann":
+            # w_alpha proportional to m_alpha * exp(-dG_ads_H[alpha] / kT).
+            # Diagnostic mode: used in conjunction with QSSA-theta_H this
+            # double-counts the thermodynamics of H adsorption. Use only to
+            # probe sensitivity of the answer to site-type "population".
+            if not getattr(self, "_boltzmann_warned", False):
+                log.warning("weighting='boltzmann': diagnostic mode, "
+                            "double-counts thermo with QSSA on theta_H.")
+                self._boltzmann_warned = True
+            e = np.array([self.dG_H.get(tid, 0.0) for tid in self.ids])
+            m = np.array([self.mults[tid] for tid in self.ids], dtype=float)
+            raw = m * np.exp(-(e - e.min()) / self._kT)
+            w = raw / raw.sum()
         else:
             w = np.full(N, 1.0 / N)
 

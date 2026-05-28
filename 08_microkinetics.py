@@ -135,11 +135,18 @@ def main():
     # ── H2 gas reference ───────────────────────────────────────────────────────
 
     h2_cache = base_dir / "h2_minima" / "h2_gas.json"
-    h2_gas_energy = compute_h2_gas_reference(
+
+    # Need ZPE(H2,g) only if corrections.mode == "explicit". Probe config now.
+    _cor_block = cfg.get("microkinetics", {}).get("corrections", {})
+    _need_zpe_h2 = (str(_cor_block.get("mode", "manual")).lower() == "explicit")
+    h2_gas_data = compute_h2_gas_reference(
         cfg["nep"]["potential_file"],
         cfg["nep"]["device"],
         h2_cache,
+        compute_zpe=_need_zpe_h2,
     )
+    h2_gas_energy = float(h2_gas_data["E_h2_gas_eV"])
+    h2_gas_zpe = float(h2_gas_data["zpe_eV"]) if "zpe_eV" in h2_gas_data else None
 
     # ── MicrokineticsConfig ────────────────────────────────────────────────────
 
@@ -163,27 +170,99 @@ def main():
 
     # ── adsorption free energies ───────────────────────────────────────────────
 
-    dG_ads_H  = compute_dG_ads_H(types, E_bare, h2_gas_energy, mkcfg.corr_H_eV)
-    dG_ads_H2 = compute_dG_ads_H2(h2_minima_list, E_bare, h2_gas_energy, mkcfg.corr_H2_eV)
+    if mkcfg.corrections_mode == "manual":
+        dG_ads_H  = compute_dG_ads_H(types, E_bare, h2_gas_energy,
+                                     mode="manual", corr_H=mkcfg.corr_H_eV)
+        dG_ads_H2 = compute_dG_ads_H2(h2_minima_list, E_bare, h2_gas_energy,
+                                      mode="manual", corr_H2=mkcfg.corr_H2_eV)
 
-    # ── per-type ZPE correction ────────────────────────────────────────────────
-    zpe_cfg = cfg.get("microkinetics", {}).get("zpe_corrections", {})
-    if zpe_cfg.get("enabled", False):
-        vibs_dir = base_dir / "vibs"
-        zero_thr = float(cfg.get("vibrations", {}).get("zero_threshold_cm", 10.0))
-        zpe_per_type = _load_per_type_zpe(vibs_dir, types, zero_thr)
-        if len(zpe_per_type) == len(types):
-            zpe_mean = float(np.mean(list(zpe_per_type.values())))
-            for tid, zpe in zpe_per_type.items():
-                if tid in dG_ads_H:
-                    delta = zpe - zpe_mean
-                    dG_ads_H[tid] += delta
-            log.info("Per-type ZPE applied (deviation from mean %.4f eV): %s",
-                     zpe_mean,
-                     {k: f"{zpe_per_type[k]-zpe_mean:+.4f}" for k in zpe_per_type})
-        else:
-            log.warning("ZPE: only %d/%d types found, skipping correction",
-                        len(zpe_per_type), len(types))
+        # Per-type ZPE deviation patch (manual mode only).
+        # Subtract-mean preserves only INTER-type ZPE differences; absolute
+        # binding is set by the constant corr_H. In explicit mode this would
+        # double-count ZPE, hence the branch.
+        zpe_cfg = cfg.get("microkinetics", {}).get("zpe_corrections", {})
+        if zpe_cfg.get("enabled", False):
+            vibs_dir = base_dir / "vibs"
+            zero_thr = float(cfg.get("vibrations", {}).get("zero_threshold_cm", 10.0))
+            zpe_per_type = _load_per_type_zpe(vibs_dir, types, zero_thr)
+            if len(zpe_per_type) == len(types):
+                zpe_mean = float(np.mean(list(zpe_per_type.values())))
+                for tid, zpe in zpe_per_type.items():
+                    if tid in dG_ads_H:
+                        delta = zpe - zpe_mean
+                        dG_ads_H[tid] += delta
+                log.info("Per-type ZPE applied (deviation from mean %.4f eV): %s",
+                         zpe_mean,
+                         {k: f"{zpe_per_type[k]-zpe_mean:+.4f}" for k in zpe_per_type})
+            else:
+                log.warning("ZPE: only %d/%d types found, skipping correction",
+                            len(zpe_per_type), len(types))
+
+    elif mkcfg.corrections_mode == "explicit":
+        # Load ZPEs computed in step 4. Hard-fail if missing — no silent fallback
+        # to manual numbers, since the whole point of explicit is self-consistency.
+        bare_npz = base_dir / "vibs" / "bare_cluster.npz"
+        if not bare_npz.is_file():
+            log.error(
+                "corrections.mode='explicit' but %s is missing.\n"
+                "Re-run step 4 (04_vibrations.py) so that the bare-cluster "
+                "Hessian is computed.", bare_npz
+            )
+            sys.exit(1)
+        zpe_bare = float(np.load(bare_npz)["zpe_eV"])
+
+        if h2_gas_zpe is None:
+            log.error("corrections.mode='explicit' requires ZPE(H2,gas) but "
+                      "h2_gas.json has no 'zpe_eV' field. Delete %s and rerun "
+                      "step 8 to force recomputation.", h2_cache)
+            sys.exit(1)
+
+        vibs_summary_dict = vibs_summary if isinstance(vibs_summary, dict) else {}
+        type_zpe_dict_raw = vibs_summary_dict.get("type_zpe_eV", {}) or {}
+        type_h2_zpe_raw   = vibs_summary_dict.get("type_h2_zpe_eV", {}) or {}
+        type_zpe_dict  = {int(k): float(v) for k, v in type_zpe_dict_raw.items()}
+        type_h2_zpe    = {int(k): float(v) for k, v in type_h2_zpe_raw.items()}
+
+        if not type_zpe_dict:
+            log.error(
+                "corrections.mode='explicit' but type_zpe_eV missing from "
+                "vibs/summary.json. Re-run step 4 with current code so per-type "
+                "ZPEs are written."
+            )
+            sys.exit(1)
+
+        T_S_H2 = mkcfg.T_S_H2_gas_eV
+        log.info("Explicit corrections: ZPE(bare)=%.4f eV, ZPE(H2,g)=%.4f eV, "
+                 "0.5*T*S(H2,g)=%.4f eV", zpe_bare, h2_gas_zpe, 0.5*T_S_H2)
+
+        dG_ads_H = compute_dG_ads_H(
+            types, E_bare, h2_gas_energy,
+            mode="explicit",
+            zpe_bare_eV=zpe_bare,
+            zpe_H2_gas_eV=h2_gas_zpe,
+            zpe_cluster_H_per_type=type_zpe_dict,
+            T_S_H2_gas_eV=T_S_H2,
+        )
+        dG_ads_H2 = compute_dG_ads_H2(
+            h2_minima_list, E_bare, h2_gas_energy,
+            mode="explicit",
+            zpe_bare_eV=zpe_bare,
+            zpe_H2_gas_eV=h2_gas_zpe,
+            zpe_cluster_H2_per_type=type_h2_zpe,
+            T_S_H2_gas_eV=T_S_H2,
+        )
+
+        # Diagnostic: per-type explicit correction added to base
+        for t in types:
+            tid = int(t["type_id"])
+            if tid in type_zpe_dict:
+                dZPE = type_zpe_dict[tid] - zpe_bare - 0.5 * h2_gas_zpe
+                log.info("type %s: dZPE_H=%+.4f eV, total H correction=%+.4f eV",
+                         t["type_label"], dZPE, dZPE + 0.5 * T_S_H2)
+
+    else:
+        log.error("Unknown corrections.mode: %s", mkcfg.corrections_mode)
+        sys.exit(1)
 
     log.info("dG_ads_H  per type: %s", {k: f"{v:+.3f}" for k, v in dG_ads_H.items()})
     log.info("dG_ads_H2 per type: %s", {k: f"{v:+.3f}" for k, v in dG_ads_H2.items()})
@@ -258,10 +337,11 @@ def main():
 
     metrics = tafel_metrics(sweep["U_grid"], sweep["J_total"])
     dump_json(metrics, out_dir / "tafel_metrics.json")
-    log.info("Tafel metrics: j0=%.2e mA/cm2  eta10=%.3f V  slope=%.1f mV/dec",
-             metrics.get("j0_mA_cm2") or 0,
-             metrics.get("eta10_V") or 0,
-             metrics.get("tafel_slope_mVdec") or 0)
+    _eta10_str = f"{metrics['eta10_V']:.3f} V" if metrics.get("eta10_V") is not None else "not reached"
+    _j0_str    = f"{metrics['j0_mA_cm2']:.2e}" if metrics.get("j0_mA_cm2") is not None else "n/a"
+    _sl_str    = f"{metrics['tafel_slope_mVdec']:.1f}" if metrics.get("tafel_slope_mVdec") is not None else "n/a"
+    log.info("Tafel metrics: j0=%s mA/cm2  eta10=%s  slope=%s mV/dec",
+             _j0_str, _eta10_str, _sl_str)
 
     # ── k_HER from this run ───────────────────────────────────────────────────
 
@@ -332,11 +412,9 @@ def main():
         log.info("  k_hop (300 K)     = %.2e s⁻¹", k_hop_300)
     if ratio:
         log.info("  k_hop / k_HER     = %.2e", ratio)
-    log.info("  j₀                = %.2e mA/cm²",
-             metrics.get("j0_mA_cm2") or 0)
-    log.info("  η₁₀               = %.3f V", metrics.get("eta10_V") or 0)
-    log.info("  Tafel slope        = %.0f mV/dec",
-             metrics.get("tafel_slope_mVdec") or 0)
+    log.info("  j₀                = %s mA/cm²", _j0_str)
+    log.info("  η₁₀               = %s", _eta10_str)
+    log.info("  Tafel slope        = %s mV/dec", _sl_str)
     log.info("=" * 60)
 
 

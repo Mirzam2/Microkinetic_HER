@@ -251,11 +251,11 @@ def main():
 
     # H2 gas reference
     h2_cache = out_dir / "h2_gas.json"
-    h2_gas_energy = compute_h2_gas_reference(
+    h2_gas_energy = float(compute_h2_gas_reference(
         cfg["nep"]["potential_file"],
         cfg["nep"]["device"],
         h2_cache,
-    )
+    )["E_h2_gas_eV"])
 
     log.info("Processing %d types...", len(types))
     results = []
